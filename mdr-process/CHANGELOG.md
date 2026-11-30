@@ -11,6 +11,18 @@ Bump the version in `mdr-process/Cargo.toml` in the same PR as the change:
   database or iRODS, or in its command line;
 - **patch** (0.2.0 -> 0.2.1) for everything else.
 
+## 0.44.0 (unreleased)
+
+- **`import` no longer matches a simulation by its old, joined-MD5
+  `unique_file_hash_string`** (mdrepo-rs#43). Every stored value has been
+  the SHA-256 digest since Ken converted them by hand on 2026-10-22; the
+  backup table of the old values (`ufh_before_digest_2026_10_22`) was
+  dropped from staging and prod on 2026-11-30, so nothing in the database
+  holds the joined form any more. Removed: the payload field
+  `legacy_unique_file_hash_string`, the lookup by it, and
+  `legacy_unique_file_hash`. A payload written by an older build still
+  imports; serde ignores the field.
+
 ## 0.43.0 (unreleased)
 
 - **`ticket` runs at most `--num-threads` landings at once, and a landing
