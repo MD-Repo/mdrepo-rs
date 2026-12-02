@@ -2768,9 +2768,9 @@ pub fn make_import_json(
 /// same heavy-atom formula: /c alone names no element, so benzene verified
 /// against pyridine and a fluoro- against a chloro-analogue (review F4). A
 /// different element anywhere is "Unable to verify". Hydrogens are not part
-/// of it: protonation is expected to differ, and is passed in silence. A
-/// hydrogen difference protonation does not explain (a redox or saturation
-/// state) still verifies, with a warning (`hydrogen_warning`).
+/// of it, and a hydrogen difference of any kind (protonation, or a redox or
+/// saturation state) verifies in silence: only a heavy-atom mismatch is
+/// worth a warning (team, 2026-11-19, on #107).
 ///
 /// AN INFERRED PEPTIDE is a ligand by sequence (`inferred_peptide_ligand`),
 /// placed on a chain by `place_sequence_ligands` as a declared one is;
@@ -2806,41 +2806,20 @@ fn resolve_ligands(
                 if given_ligand.is_sequence() {
                     continue;
                 }
-                // The match, and what there is to say about its hydrogens.
-                // One with nothing to say is preferred to one with a warning
-                let mut matched: Option<Option<String>> = None;
-                // Once a match with a warning is found, only a candidate with
-                // its heavy atoms can be a better one: each check is a Python
-                // process, so the others are not run
-                let mut heavy_atoms: Option<u32> = None;
+                let mut matched = false;
                 for inferred in &inferred_ligands {
-                    let n = inferred.structure.num_heavy_atoms;
-                    if heavy_atoms.is_some_and(|h| h > 0 && n > 0 && h != n) {
-                        continue;
-                    }
                     let check = check_ligand(given_ligand, inferred, script_dir, uv)?;
-                    if !verified(&check) {
-                        continue;
-                    }
-                    match hydrogen_warning(ligand_num, given_ligand, &check) {
-                        None => {
-                            matched = Some(None);
-                            break;
-                        }
-                        warning => {
-                            matched.get_or_insert(warning);
-                            heavy_atoms.get_or_insert(n);
-                        }
+                    if verified(&check) {
+                        matched = true;
+                        break;
                     }
                 }
-                match matched {
-                    Some(None) => {}
-                    Some(Some(warning)) => warnings.push(warning),
-                    None => warnings.push(format!(
+                if !matched {
+                    warnings.push(format!(
                         "Unable to verify ligand [{ligand_num}] ({}){}",
                         given_ligand.identity(),
                         peptide_aside(peptides)
-                    )),
+                    ));
                 }
             }
         } else {
@@ -3137,33 +3116,6 @@ fn place_ligand_chains(
 }
 
 // --------------------------------------------------
-/// A warning for a declared ligand verified on its heavy atoms whose
-/// hydrogens differ from the structure's by more than protonation, or `None`
-/// when there is nothing to say: an exact or InChI match, a difference of
-/// protons alone, or a compare_smiles.py that does not report hydrogens.
-fn hydrogen_warning(
-    ligand_num: usize,
-    ligand: &metadata::Ligand,
-    check: &CheckedLigand,
-) -> Option<String> {
-    if check.exact_match
-        || same_nonempty_inchi(check)
-        || check.same_hydrogens_less_charge != Some(false)
-    {
-        return None;
-    }
-    Some(format!(
-        "Ligand [{ligand_num}] ({}) has the heavy atoms and bonds of the \
-         ligand in the structure but not its hydrogens, and protonation does \
-         not account for the difference: {} declared, {} read from the \
-         structure. It was accepted as declared",
-        ligand.identity(),
-        check.formula1,
-        check.formula2
-    ))
-}
-
-// --------------------------------------------------
 /// Whether `compare_smiles.py` verified a declared structure: an exact
 /// match, the same heavy atoms and bonds, or the same InChI. Two empty
 /// InChIs are not the same InChI: both toolkits failed, and that says nothing
@@ -3206,19 +3158,11 @@ pub fn inferred_peptide_ligands(peptides: &[InferredPeptide]) -> Vec<metadata::L
         .collect()
 }
 
-/// A name for an inferred peptide ligand: its residue names, `DAL-SAR-DAL-MLE`,
-/// the first eight and a count past that
+/// A name for an inferred peptide ligand: all its residue names, caps
+/// included, `ACE-DAL-SAR-DAL-MLE-NME`. `md_ligand.name` is a text column, so
+/// a long peptide keeps its full name
 fn peptide_name(peptide: &InferredPeptide) -> String {
-    const SHOWN: usize = 8;
-    let names = &peptide.resnames;
-    if names.len() <= SHOWN {
-        return names.join("-");
-    }
-    format!(
-        "{}-... ({} residues)",
-        names[..SHOWN].join("-"),
-        names.len()
-    )
+    peptide.resnames.join("-")
 }
 
 /// What to add to "Unable to verify ligand [n]" when the structure has a
@@ -6439,10 +6383,7 @@ mol_id: No ligand-like residue found in minimal.pdb
             resnames: vec!["MLE".to_string(); 11],
             cyclic: true,
         };
-        assert_eq!(
-            peptide_name(&long),
-            "MLE-MLE-MLE-MLE-MLE-MLE-MLE-MLE-... (11 residues)"
-        );
+        assert_eq!(peptide_name(&long), ["MLE"; 11].join("-"));
     }
 
     /// With nothing declared, an inferred peptide is recorded as a ligand
@@ -6548,11 +6489,7 @@ mol_id: No ligand-like residue found in minimal.pdb
         assert_eq!(placed, HashMap::from([(0, 1)]));
     }
 
-    fn checked(
-        exact: bool,
-        same_connectivity: bool,
-        same_hydrogens_less_charge: Option<bool>,
-    ) -> CheckedLigand {
+    fn checked(exact: bool, same_connectivity: bool) -> CheckedLigand {
         CheckedLigand {
             smi1_canonical: String::new(),
             smi2_canonical: String::new(),
@@ -6568,60 +6505,28 @@ mol_id: No ligand-like residue found in minimal.pdb
             inchi1: String::new(),
             inchi2: String::new(),
             connectivity_layer: None,
-            same_hydrogens_less_charge,
             same_heavy_atoms: Some(same_connectivity),
         }
     }
 
-    /// Two empty InChIs (both toolkits failed) are not the same molecule,
-    /// and say nothing about hydrogens either (review of #107)
+    /// Two empty InChIs (both toolkits failed) are not the same molecule
+    /// (review of #107)
     #[test]
     fn two_empty_inchis_do_not_verify() {
-        let mut check = checked(false, false, Some(false));
+        let mut check = checked(false, false);
         check.same_inchi = true;
         assert!(!verified(&check));
 
         check.inchi1 = "InChI=1S/CH4/h1H4".into();
         check.inchi2 = "InChI=1S/CH4/h1H4".into();
         assert!(verified(&check));
-
-        let ligand = declared_smiles("methane", "C");
-        let mut empty = checked(false, true, Some(false));
-        empty.same_inchi = true;
-        assert!(hydrogen_warning(0, &ligand, &empty).is_some());
-    }
-
-    #[test]
-    fn a_hydrogen_difference_past_protonation_is_a_warning() {
-        let ligand = declared_smiles("cyclohexane", "C1CCCCC1");
-
-        let warning = hydrogen_warning(0, &ligand, &checked(false, true, Some(false)))
-            .expect("a warning");
-        assert!(warning.starts_with("Ligand [0] (C1CCCCC1) has the heavy atoms"));
-        assert!(warning.contains("C6H12 declared, C6H6 read from the structure"));
-        assert!(warning.ends_with("It was accepted as declared"));
-
-        // Protonation alone, an exact match, and a compare_smiles.py from
-        // before it reported hydrogens: nothing to say
-        assert_eq!(
-            hydrogen_warning(0, &ligand, &checked(false, true, Some(true))),
-            None
-        );
-        assert_eq!(
-            hydrogen_warning(0, &ligand, &checked(true, true, Some(false))),
-            None
-        );
-        assert_eq!(
-            hydrogen_warning(0, &ligand, &checked(false, true, None)),
-            None
-        );
     }
 
     /// Travis's rule of 2026-11-12, end to end through compare_smiles.py: a
-    /// heavy-atom mismatch is not verified; a hydrogen mismatch verifies with
-    /// a warning; protonation verifies in silence.
+    /// heavy-atom mismatch is not verified; any hydrogen difference verifies
+    /// in silence (team, 2026-11-19).
     #[test]
-    fn a_declared_ligand_is_verified_on_heavy_atoms_and_warned_on_hydrogens() {
+    fn a_declared_ligand_is_verified_on_heavy_atoms_alone() {
         let Some((uv, script_dir)) = heavy_atom_check_available() else {
             eprintln!(
                 "skipping: no uv, resolver script or Python environment, or a \
@@ -6661,15 +6566,9 @@ mol_id: No ligand-like residue found in minimal.pdb
         // The acid declared, the carboxylate simulated
         assert!(run("CC(=O)O", &["CC(=O)[O-]"]).is_empty());
 
-        // Octanoic acid declared, octenoic simulated
-        let warnings = run("CCCCCCCC(=O)O", &["CCCCCC=CC(=O)O"]);
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(warnings[0].contains("not its hydrogens"), "{warnings:?}");
-
-        // A match with nothing to say is taken over one with a warning
-        assert!(
-            run("CCCCCCCC(=O)O", &["CCCCCC=CC(=O)O", "CCCCCCCC(=O)[O-]"]).is_empty()
-        );
+        // Octanoic acid declared, octenoic simulated: a saturation state,
+        // which is hydrogens alone
+        assert!(run("CCCCCCCC(=O)O", &["CCCCCC=CC(=O)O"]).is_empty());
     }
 
     /// An INFERRED ligand was declared by nobody, so the column must be NULL.
