@@ -2585,17 +2585,12 @@ pub fn make_import_json(
         )?
     };
 
-    // The declared sequence ligands are placed on chains, or with nothing
-    // declared the peptides mol_id.py found; only a declared one that cannot
-    // be placed refuses the import
-    let peptides = match args.meta.ligands {
-        Some(_) => vec![],
-        None => inferred_peptide_ligands(&inferred_peptides),
-    };
-    let (mut chains, ligand_chains) = match args.meta.ligands.as_ref() {
-        Some(declared) => place_chains(&structure_chains, Some(declared), full_pdb)?,
-        None => place_sequence_ligands(&structure_chains, &peptides, false, full_pdb)?,
-    };
+    let (mut chains, ligand_chains, peptides) = place_ligand_chains(
+        &structure_chains,
+        args.meta.ligands.as_ref(),
+        &inferred_peptides,
+        full_pdb,
+    )?;
 
     let file_md5s = get_file_md5s(&args.meta, args.input_dir);
     let unique_file_hash_string = unique_file_hash(&file_md5s);
@@ -3118,6 +3113,27 @@ fn collect_processed_files(
     }
 
     Ok(files)
+}
+
+// --------------------------------------------------
+/// The chains, which ligand is which chain, and the inferred peptides as
+/// ligands. The declared sequence ligands are placed on chains, or with
+/// nothing declared the peptides mol_id.py found; only a declared one that
+/// cannot be placed refuses the import. The peptides are returned either way:
+/// with ligands declared they are not placed, but `resolve_ligands` names
+/// them when a declared SMILES has nothing else to be compared with.
+fn place_ligand_chains(
+    structure_chains: &[sequence::Chain],
+    declared: Option<&Vec<metadata::Ligand>>,
+    inferred_peptides: &[InferredPeptide],
+    full_pdb: &Path,
+) -> Result<(Vec<ImportChain>, HashMap<usize, u32>, Vec<metadata::Ligand>)> {
+    let peptides = inferred_peptide_ligands(inferred_peptides);
+    let (chains, ligand_chains) = match declared {
+        Some(declared) => place_chains(structure_chains, Some(declared), full_pdb)?,
+        None => place_sequence_ligands(structure_chains, &peptides, false, full_pdb)?,
+    };
+    Ok((chains, ligand_chains, peptides))
 }
 
 // --------------------------------------------------
@@ -6496,6 +6512,40 @@ mol_id: No ligand-like residue found in minimal.pdb
 
         let warnings = unverifiable_ligands(&given, &[]);
         assert!(warnings[0].ends_with("no ligand was found in the structure"));
+    }
+
+    /// The same, through the placement `make_import_json` uses: with a
+    /// ligand declared the inferred peptide is not placed, but it is still
+    /// returned for the warning. It once came back empty whenever anything
+    /// was declared, so the warning said "no ligand was found" (#135).
+    #[test]
+    fn a_declared_smiles_still_sees_the_inferred_peptide() {
+        use sequence::PolymerType::Protein;
+        let dir = tempfile::tempdir().unwrap();
+        let pdb = complex(dir.path(), vec![]);
+        let structure = vec![splitter_chain(
+            "A",
+            Protein,
+            &["DAL", "SAR", "DAL", "MLE"],
+            0,
+        )];
+        let given = vec![declared_smiles("cyclosporin", "CC(C)C")];
+
+        let (_, placed, peptides) =
+            place_ligand_chains(&structure, Some(&given), &[tetrapeptide()], &pdb)
+                .unwrap();
+        assert!(placed.is_empty(), "{placed:?}");
+        let warnings = unverifiable_ligands(&given, &peptides);
+        assert!(
+            warnings[0]
+                .contains("the structure has a peptide ligand (DAL-SAR-DAL-MLE)"),
+            "{warnings:?}"
+        );
+
+        // With nothing declared, the same peptide is placed on its chain
+        let (_, placed, _) =
+            place_ligand_chains(&structure, None, &[tetrapeptide()], &pdb).unwrap();
+        assert_eq!(placed, HashMap::from([(0, 1)]));
     }
 
     fn checked(
