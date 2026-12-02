@@ -2599,7 +2599,6 @@ pub fn make_import_json(
 
     let file_md5s = get_file_md5s(&args.meta, args.input_dir);
     let unique_file_hash_string = unique_file_hash(&file_md5s);
-    let legacy_unique_file_hash_string = legacy_unique_file_hash(&file_md5s);
 
     let blast_start = Instant::now();
     let declared_uniprot_ids: Vec<String> =
@@ -2698,7 +2697,6 @@ pub fn make_import_json(
         simulation_id: args.reprocess_simulation_id,
         lead_contributor_orcid,
         unique_file_hash_string,
-        legacy_unique_file_hash_string: Some(legacy_unique_file_hash_string),
         alias: args.meta.alias,
         description: args.meta.description,
         short_description: args.meta.short_description,
@@ -4343,16 +4341,10 @@ pub fn get_file_md5s(meta: &Meta, input_dir: &Path) -> Vec<String> {
 /// so a simulation of more than about 80 files could not be imported at all:
 /// zenodo:14013285's Folding@home runs, 85 to 100 clone trajectories each,
 /// failed on "index row size 3384 exceeds btree version 4 maximum 2704"
-/// (2026-10-21). Simulations imported before carry the joined form, which
-/// [`legacy_unique_file_hash`] still produces for `import` to match them by.
+/// (2026-10-21). Every stored value was converted to the digest by hand on
+/// 2026-10-22 (mdrepo-rs#43).
 pub fn unique_file_hash(md5s: &[String]) -> String {
-    sha256_hex(legacy_unique_file_hash(md5s).as_bytes())
-}
-
-/// The form `unique_file_hash_string` took before it was digested: the sorted
-/// MD5s joined with commas. Only for matching simulations imported then.
-pub fn legacy_unique_file_hash(md5s: &[String]) -> String {
-    md5s.join(",")
+    sha256_hex(md5s.join(",").as_bytes())
 }
 
 /// A simulation's `unique_file_hash_string` from its metadata and files.
@@ -7111,8 +7103,7 @@ mol_id: No ligand-like residue found in minimal.pdb
 
     /// The file set's identifier is a fixed-size digest of the sorted MD5s,
     /// the same whatever order the files come in and the same length for
-    /// 3 files or 300; the joined form it replaces is still produced, for
-    /// simulations imported before the digest.
+    /// 3 files or 300.
     #[test]
     fn unique_file_hash_is_a_digest_of_the_sorted_md5s() {
         let a = "0cc175b9c0f1b6a831c399e269772661".to_string();
@@ -7121,7 +7112,6 @@ mol_id: No ligand-like residue found in minimal.pdb
         let digest = unique_file_hash(&few);
         assert_eq!(digest.len(), 64);
         assert!(digest.chars().all(|c| c.is_ascii_hexdigit()));
-        assert_eq!(legacy_unique_file_hash(&few), format!("{a},{b}"));
 
         // `printf '%s' "$a,$b" | sha256sum`: independent of sha2, so a
         // dependency bump cannot change the stored strings unnoticed
@@ -7132,7 +7122,7 @@ mol_id: No ligand-like residue found in minimal.pdb
 
         let many: Vec<String> = (0..100).map(|i| format!("{i:032x}")).collect();
         assert_eq!(unique_file_hash(&many).len(), 64);
-        assert!(legacy_unique_file_hash(&many).len() > 2704);
+        assert!(many.join(",").len() > 2704);
         assert_ne!(unique_file_hash(&many), digest);
     }
 
