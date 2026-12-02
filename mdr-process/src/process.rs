@@ -2587,11 +2587,10 @@ pub fn make_import_json(
 
     // The declared sequence ligands are placed on chains, or with nothing
     // declared the peptides mol_id.py found; only a declared one that cannot
-    // be placed refuses the import
-    let peptides = match args.meta.ligands {
-        Some(_) => vec![],
-        None => inferred_peptide_ligands(&inferred_peptides),
-    };
+    // be placed refuses the import. The peptides are listed either way:
+    // with ligands declared they are not placed, but resolve_ligands names
+    // them when a declared SMILES has nothing else to be compared with
+    let peptides = inferred_peptide_ligands(&inferred_peptides);
     let (mut chains, ligand_chains) = match args.meta.ligands.as_ref() {
         Some(declared) => place_chains(&structure_chains, Some(declared), full_pdb)?,
         None => place_sequence_ligands(&structure_chains, &peptides, false, full_pdb)?,
