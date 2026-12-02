@@ -11,7 +11,7 @@ Bump the version in `mdr-process/Cargo.toml` in the same PR as the change:
   database or iRODS, or in its command line;
 - **patch** (0.2.0 -> 0.2.1) for everything else.
 
-## 0.42.0 (unreleased)
+## 0.45.0 (unreleased)
 
 Ligand chemistry (review F2-F5), as decided 2026-11-12. Needs
 simulation-processing's `ligand-chemistry` change for all but the first
@@ -61,6 +61,93 @@ hydrogens and an older `mol_id.py` no peptides, and both are read as before.
   charges 0 to +-6, and nothing for a glycan or a lipid written as several
   residues. A rerun recomputes `inferred_ligands.json` because the script's
   hash changed (0.19.0).
+||||||| ed4dbcc
+
+## 0.44.0 (unreleased)
+
+- **`import` no longer matches a simulation by its old, joined-MD5
+  `unique_file_hash_string`** (mdrepo-rs#43). Every stored value has been
+  the SHA-256 digest since Ken converted them by hand on 2026-10-22; the
+  backup table of the old values (`ufh_before_digest_2026_10_22`) was
+  dropped from staging and prod on 2026-11-30, so nothing in the database
+  holds the joined form any more. Removed: the payload field
+  `legacy_unique_file_hash_string`, the lookup by it, and
+  `legacy_unique_file_hash`. A payload written by an older build still
+  imports; serde ignores the field.
+
+## 0.43.0 (unreleased)
+
+- **`ticket` runs at most `--num-threads` landings at once, and a landing
+  holds no database connection while it processes** (mdrepo-rs#130). On
+  2026-11-19 all five prod jobs for five 200-landing tickets failed on
+  "remaining connection slots are reserved": one `mdr-process` held 79
+  connections, one per landing in flight, with `--num-threads 4`.
+  - Why so many landings: they ran by rayon `into_par_iter` on the global
+    pool, and `reference::in_pool` runs UniProt fetches on a second pool
+    with `install`. A global-pool worker waiting on another pool runs other
+    jobs from its own, including whole new landings. Reproduced in
+    `bounded::tests::rayon_par_iter_runs_more_landings_than_threads`
+    (ignored; 16 landings at once on 2 threads).
+  - New `bounded::map_bounded`: the landings run on `--num-threads` OS
+    threads (rayon's global pool size), results in order; inside a landing,
+    `process` still uses the global pool. A panic keeps its own message.
+  - The feedback connection is closed after "Processing started" and a new
+    one is opened for the result, instead of one held through fetch,
+    conversion, BLAST and push.
+  - Feedback connections (setup, start, result, ticket complete) are tried
+    3 times, 2 s then 4 s apart, so a full Postgres for a moment no longer
+    loses a landing's upload instance.
+  - Throughput: landings that used to overlap by accident now wait their
+    turn. If a large ticket runs slower, raise `--num-threads`.
+
+## 0.42.1 (unreleased)
+
+- **The `solvent` check's share warning needs something to strip in
+  full.** It warned whenever minimal kept more than half of full's atoms,
+  so every deposit with no solvent in full got it: all 250 DDD and
+  PLAS-20K folders tested on 2026-11-19 (minimal = full, 100%), and the
+  warning reaches the submitter. Now it warns only when full holds a
+  residue `stripped_from_minimal` names or a water-shaped one; otherwise an
+  info line says there was nothing to strip. The cost: a full whose only
+  solvent is under unlisted, non-water-shaped names (an unlisted lipid or
+  organic solvent) is no longer reported. One extra pass over full's
+  residues, already in memory; no file is read again.
+
+## 0.42.0 (unreleased)
+
+- **New output check, `solvent`: minimal must keep none of what it is meant
+  to strip.** `solute` turned around. Found 2026-11-17: Zenodo 4501408's 20
+  staging deposits kept all their water in minimal (MDR00004692: 190,491 of
+  221,089 atoms) because Desmond names TIP3P `T3P` and simulation-processing's
+  `KNOWN_WATER` did not have it (simulation-processing#59, fixed in #60).
+  Nothing caught it until the viewer showed the protein buried in solvent.
+  - FAIL when minimal holds a residue `stripped_from_minimal` names: water
+    under any case (`MINIMAL_WATER` and `sequence::WATER`; water left in
+    minimal is always a fault, so OHH and T3H, which only the GROMACS path
+    strips, fail on every path), or an ion or lipid simulation-processing
+    strips, with its exact case (`MINIMAL_IONS`, `MINIMAL_LIPIDS` = its
+    `KNOWN_IONS`, `KNOWN_LIPIDS`). cpptraj masks and `gmx make_ndx` match
+    residue names with case, so `Mg2+` is stripped and `MG2+` kept; the
+    check follows, so a kept `MG2+` is not a failure. The ignored test
+    `strip_lists_match_simulation_processing` (MDR_SIMPROC_DIR) compares
+    the lists. `dropped_from_minimal`, the `solute` check's lenient reading,
+    still ignores case.
+  - FAIL when minimal holds a residue of three atoms, one O and two H (or
+    D) by element: water under a name no list has. A .psf pair gives no
+    elements, so this needs the .pdb or .mmcif pair.
+  - WARN, when neither failed, when minimal keeps more than half of full's
+    atoms (`MINIMAL_SHARE_WARN`): solvent or lipids under unlisted names, or
+    an implicit-solvent or vacuum run, which has nothing to strip and is why
+    this does not fail. The warning reaches the submitter's warnings.
+  - Like every output check, a failure stops `process` before anything is
+    imported or pushed; `--skip-output-checks` is the override.
+    `minimal_lipid.*` keeps lipids on purpose and is not read.
+- `solute` and `solvent` read the full/minimal pair once (.pdb, else
+  .mmcif, else .psf).
+- Known disagreement this will now catch: `MINIMAL_DROPS` has `OHH` and
+  `T3H` (GROMACS's `residuetypes.dat` waters) and `KNOWN_WATER` does not,
+  so a cpptraj-path record using either name fails here until
+  simulation-processing strips them too.
 
 ## 0.41.3 (unreleased)
 
