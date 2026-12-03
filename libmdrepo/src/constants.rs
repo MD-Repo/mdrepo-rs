@@ -1,8 +1,18 @@
 use lazy_regex::{Lazy, Regex, lazy_regex};
 use std::collections::BTreeMap;
 
-pub const MAX_FILE_SIZE_GB: u64 = 40;
-pub const MAX_FILE_SIZE_BYTES: u64 = MAX_FILE_SIZE_GB * 10u64.pow(9);
+/// The most one simulation's uploaded files may add up to, in GiB.
+///
+/// This is per simulation (every file in one landing's manifest, summed), not
+/// per file and not per multi-simulation submission. It is counted in binary
+/// units (1 GiB = 1024^3 bytes) to match md-repo-cli, which checks the same
+/// total before uploading with `MaxSimulationSubmissionSize = "40GB"` and
+/// `GigaBytes = 1024^3`. Keep the two equal: if ours were smaller, a
+/// simulation could pass the CLI, upload, and only then be refused here.
+pub const MAX_FILE_SIZE_GIB: u64 = 40;
+
+/// [`MAX_FILE_SIZE_GIB`] in bytes: 42,949,672,960.
+pub const MAX_FILE_SIZE_BYTES: u64 = MAX_FILE_SIZE_GIB * 1024 * 1024 * 1024;
 
 pub static ORCID_REGEX: Lazy<Regex> = lazy_regex!(r"^\d{4}-\d{4}-\d{4}-[A-Z\d]{4}$");
 
@@ -351,3 +361,27 @@ pub const ADDITIONAL_FILE_TYPE_FALLBACK: &str = "Miscellaneous";
 
 // md_uploaded_file.description is varchar(1000).
 pub const UPLOADED_FILE_DESCRIPTION_MAX_CHARS: usize = 1000;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn max_file_size_is_40_gib() {
+        assert_eq!(MAX_FILE_SIZE_GIB, 40);
+        assert_eq!(MAX_FILE_SIZE_BYTES, 42_949_672_960);
+    }
+
+    #[test]
+    fn max_file_size_is_above_40_billion() {
+        // The old limit was 40 * 10^9; the new one must be the larger.
+        assert!(MAX_FILE_SIZE_BYTES > 40_000_000_000);
+    }
+
+    #[test]
+    fn max_file_size_matches_cli_binary_units() {
+        // md-repo-cli: GigaBytes = MegaBytes * 1024 = 1024^3, "40GB" -> 40 * that.
+        let cli_giga: u64 = 1024 * 1024 * 1024;
+        assert_eq!(MAX_FILE_SIZE_BYTES, 40 * cli_giga);
+    }
+}

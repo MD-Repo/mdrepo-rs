@@ -1056,6 +1056,98 @@ mod tests {
         assert!(errors.iter().any(|e| e.contains("total_filesize")));
     }
 
+    /// A manifest listing one file of `size` bytes that is not on disk, so the
+    /// size limit can be tested without writing a 40 GiB file. The file's
+    /// absence adds its own "Missing expected file" error; the size errors
+    /// are checked separately.
+    fn manifest_with_missing_file_of_size(dir: &Path, size: u64) {
+        let json = format!(
+            r#"{{"total_filenum":1,"total_filesize":{size},"status":"completed","files":[{{"irods_path":"big.xtc","size":{size},"md5_hash":"00000000000000000000000000000000"}}]}}"#
+        );
+        fs::write(dir.join(COMPLETED_JSON), json).unwrap();
+    }
+
+    fn has_limit_error(errors: &[String]) -> bool {
+        errors.iter().any(|e| e.contains("exceeds limit"))
+    }
+
+    #[test]
+    fn size_exactly_at_limit_is_allowed() {
+        let dir = tempdir().unwrap();
+        manifest_with_missing_file_of_size(dir.path(), MAX_FILE_SIZE_BYTES);
+        let errors = check_manifest(dir.path()).unwrap();
+        assert!(!has_limit_error(&errors), "{errors:?}");
+        assert!(errors.iter().any(|e| e.contains("Missing expected file")));
+    }
+
+    #[test]
+    fn size_one_byte_over_limit_is_refused() {
+        let dir = tempdir().unwrap();
+        manifest_with_missing_file_of_size(dir.path(), MAX_FILE_SIZE_BYTES + 1);
+        let errors = check_manifest(dir.path()).unwrap();
+        assert!(has_limit_error(&errors), "{errors:?}");
+        assert!(errors.iter().any(|e| e.contains("42949672960")));
+    }
+
+    /// 40 billion bytes was refused before (the old limit was 40 * 10^9) and
+    /// passes md-repo-cli; it must now pass here too.
+    #[test]
+    fn size_between_40e9_and_40gib_is_allowed() {
+        for size in [40_000_000_001, 41_000_000_000, 42_949_672_959] {
+            let dir = tempdir().unwrap();
+            manifest_with_missing_file_of_size(dir.path(), size);
+            let errors = check_manifest(dir.path()).unwrap();
+            assert!(!has_limit_error(&errors), "{size}: {errors:?}");
+        }
+    }
+
+    #[test]
+    fn size_well_over_limit_is_refused() {
+        let dir = tempdir().unwrap();
+        manifest_with_missing_file_of_size(dir.path(), 100 * 1024 * 1024 * 1024);
+        assert!(has_limit_error(&check_manifest(dir.path()).unwrap()));
+    }
+
+    /// The limit is on the sum of a simulation's files, not on any one file:
+    /// two files each under the limit can still be refused together.
+    #[test]
+    fn limit_applies_to_the_sum_of_files() {
+        let dir = tempdir().unwrap();
+        let half = MAX_FILE_SIZE_BYTES / 2 + 1;
+        let total = half * 2;
+        let json = format!(
+            r#"{{"total_filenum":2,"total_filesize":{total},"status":"completed","files":[
+                {{"irods_path":"a.xtc","size":{half},"md5_hash":"00000000000000000000000000000000"}},
+                {{"irods_path":"b.xtc","size":{half},"md5_hash":"11111111111111111111111111111111"}}]}}"#
+        );
+        fs::write(dir.path().join(COMPLETED_JSON), json).unwrap();
+        assert!(has_limit_error(&check_manifest(dir.path()).unwrap()));
+    }
+
+    /// Two files that together reach exactly the limit are allowed.
+    #[test]
+    fn sum_exactly_at_limit_is_allowed() {
+        let dir = tempdir().unwrap();
+        let a = MAX_FILE_SIZE_BYTES / 2;
+        let b = MAX_FILE_SIZE_BYTES - a;
+        let json = format!(
+            r#"{{"total_filenum":2,"total_filesize":{},"status":"completed","files":[
+                {{"irods_path":"a.xtc","size":{a},"md5_hash":"00000000000000000000000000000000"}},
+                {{"irods_path":"b.xtc","size":{b},"md5_hash":"11111111111111111111111111111111"}}]}}"#,
+            a + b
+        );
+        fs::write(dir.path().join(COMPLETED_JSON), json).unwrap();
+        assert!(!has_limit_error(&check_manifest(dir.path()).unwrap()));
+    }
+
+    /// A small real upload is far under the limit.
+    #[test]
+    fn small_real_upload_has_no_limit_error() {
+        let dir = tempdir().unwrap();
+        write_upload(dir.path());
+        assert!(!has_limit_error(&check_manifest(dir.path()).unwrap()));
+    }
+
     /// A manifest check must never depend on the metadata TOML, so that a bad
     /// TOML and a bad download stay distinguishable.
     #[test]

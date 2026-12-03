@@ -11,6 +11,16 @@ Bump the version in `mdr-process/Cargo.toml` in the same PR as the change:
   database or iRODS, or in its command line;
 - **patch** (0.2.0 -> 0.2.1) for everything else.
 
+## 0.45.1 (unreleased)
+
+- **The upload size limit is now 40 GiB (42,949,672,960 bytes), up from
+  40 * 10^9.** It is still one simulation's files added together, not per
+  file and not per multi-simulation submission. md-repo-cli checks the same
+  total before uploading as `"40GB"` with 1 GB = 1024^3 bytes, so a
+  simulation between 40.0 and 42.9 billion bytes passed the CLI, uploaded,
+  and was then refused by the manifest check here. The two now agree.
+  `MAX_FILE_SIZE_GB` in `libmdrepo` is renamed `MAX_FILE_SIZE_GIB`.
+
 ## 0.45.0 (unreleased)
 
 Ligand chemistry (review F2-F5), as decided 2026-11-12. Needs
