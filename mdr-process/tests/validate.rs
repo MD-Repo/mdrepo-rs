@@ -39,11 +39,35 @@ fn have_uv() -> bool {
         .is_ok_and(|out| out.status.success())
 }
 
+/// A one-atom PDB whose z field is `z` (8 columns)
+fn one_atom_pdb(z: &str) -> String {
+    format!(
+        "ATOM      1  N   ALA A   1       0.000   0.000{z:>8}  1.00  0.00           N  \nEND\n"
+    )
+}
+
+/// The one atom of [`one_atom_pdb`] as a psf, or `n` such atoms
+fn psf(n: usize) -> String {
+    let mut s =
+        format!("PSF EXT\n\n         1 !NTITLE\n REMARKS t\n\n{n:>10} !NATOM\n");
+    for i in 1..=n {
+        s.push_str(&format!("{i} P 1 ALA N NH1 -0.47 14.007 0\n"));
+    }
+    s
+}
+
+/// The agent's files: a whole one-atom structure and its psf (the
+/// structure is checked since mmCIF-plan Q2), one-byte trajectories
 fn agent_dir(toml: &str) -> Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     std::fs::copy(toml, dir.path().join("mdrepo-metadata.toml"))?;
     for name in AGENT_FILES {
-        std::fs::write(dir.path().join(name), "x")?;
+        let content = match name {
+            "6-chol_PC.pdb" => one_atom_pdb("0.000"),
+            "6-chol_PC.psf" => psf(1),
+            _ => "x".to_string(),
+        };
+        std::fs::write(dir.path().join(name), content)?;
     }
     Ok(dir)
 }
@@ -106,5 +130,100 @@ fn an_agent_may_leave_out_software_temperature_and_orcid() -> Result<()> {
     assert!(!passed(&validate(&[], &dir)?));
     let stdout = validate(&["--agent-imported"], &dir)?;
     assert!(passed(&stdout), "{stdout}");
+    Ok(())
+}
+
+// --- the submitted PDB structure (mmCIF plan, question 2) ---
+
+/// `validate --agent-imported` on the agent's files with the structure and
+/// topology replaced
+fn validate_structure(pdb: &str, psf_text: &str) -> Result<String> {
+    let dir = agent_dir(GROMACS)?;
+    std::fs::write(dir.path().join("6-chol_PC.pdb"), pdb)?;
+    std::fs::write(dir.path().join("6-chol_PC.psf"), psf_text)?;
+    validate(&["--agent-imported"], &dir)
+}
+
+#[test]
+fn a_whole_structure_passes() -> Result<()> {
+    if !have_uv() {
+        eprintln!("skipped: no uv");
+        return Ok(());
+    }
+    let stdout = validate_structure(&one_atom_pdb("9999.999"), &psf(1))?;
+    assert!(passed(&stdout), "{stdout}");
+    Ok(())
+}
+
+#[test]
+fn an_overflowed_structure_is_refused_with_why() -> Result<()> {
+    if !have_uv() {
+        eprintln!("skipped: no uv");
+        return Ok(());
+    }
+    let stdout = validate_structure(&one_atom_pdb("********"), &psf(1))?;
+    assert!(!passed(&stdout), "{stdout}");
+    assert!(stdout.contains("1 error"), "{stdout}");
+    assert!(
+        stdout.contains("6-chol_PC.pdb: 1 of 1 atoms have coordinates that do not fit"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("line 1: columns 47-54"), "{stdout}");
+    Ok(())
+}
+
+#[test]
+fn a_shifted_structure_is_refused() -> Result<()> {
+    if !have_uv() {
+        eprintln!("skipped: no uv");
+        return Ok(());
+    }
+    let pdb = "ATOM      1  N   ALA A   1       0.000   0.000 10000.500  1.00  0.00           N  \n";
+    let stdout = validate_structure(pdb, &psf(1))?;
+    assert!(
+        stdout.contains("line 1: columns 47-54 hold \" 10000.5\""),
+        "{stdout}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_structure_and_topology_of_different_sizes_are_refused() -> Result<()> {
+    if !have_uv() {
+        eprintln!("skipped: no uv");
+        return Ok(());
+    }
+    let stdout = validate_structure(&one_atom_pdb("0.000"), &psf(2))?;
+    assert!(
+        stdout.contains(
+            "6-chol_PC.pdb has 1 atoms (in its first model) but 6-chol_PC.psf has 2"
+        ),
+        "{stdout}"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_unreadable_topology_does_not_refuse_the_structure() -> Result<()> {
+    if !have_uv() {
+        eprintln!("skipped: no uv");
+        return Ok(());
+    }
+    let stdout = validate_structure(&one_atom_pdb("0.000"), "x")?;
+    assert!(passed(&stdout), "{stdout}");
+    Ok(())
+}
+
+#[test]
+fn an_empty_structure_is_refused() -> Result<()> {
+    if !have_uv() {
+        eprintln!("skipped: no uv");
+        return Ok(());
+    }
+    let stdout = validate_structure("REMARK empty\nEND\n", &psf(1))?;
+    assert!(
+        stdout.contains("6-chol_PC.pdb has no ATOM or HETATM records"),
+        "{stdout}"
+    );
     Ok(())
 }

@@ -11,6 +11,30 @@ Bump the version in `mdr-process/Cargo.toml` in the same PR as the change:
   database or iRODS, or in its command line;
 - **patch** (0.2.0 -> 0.2.1) for everything else.
 
+## 0.46.0 (unreleased)
+
+- **`validate` checks a submitted PDB structure** (mmCIF-primary plan,
+  question 2, decided 2026-12-10). A PDB is accepted from any engine when
+  its data is whole, so the mmCIF can be built from it. On the first model:
+  - every coordinate must be an 8.3f number in its columns (31-38, 39-46,
+    47-54), or the upload is refused, naming the lines and why. This
+    catches `********` (cpptraj) and, new, a value printed too wide for
+    its field (`gmx`, printf: `10000.500`), which shifts every later column
+    and used to be read as the wrong number;
+  - the atom count must equal the topology's, when the topology is a psf,
+    an AMBER prmtop (`.prmtop`, `.parm7`, or `.top` holding one) or a
+    `.gro`; other topologies are left to processing;
+  - atom and residue names are compared with that topology, in order:
+    differences are warnings, unless most atom names differ (an error).
+    A name cut to the PDB's columns, and common spellings of water and
+    histidine, count as the same.
+  - Atom serials (they wrap past 99,999) and residue numbers (past 9,999)
+    are not checked: an atom is known by its place in the file.
+- A topology this cannot read, or one with no atoms, is a warning, not an
+  error.
+- New module `structure_check`. Version note: mdrepo-rs#136 also claims
+  0.46.0; whichever merges second takes 0.47.0.
+
 ## 0.45.1 (unreleased)
 
 - **The upload size limit is now 40 GiB (42,949,672,960 bytes), up from

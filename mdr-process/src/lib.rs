@@ -13,6 +13,7 @@ pub mod reference;
 pub mod reprocess;
 pub mod residue_formulas;
 pub mod sequence;
+pub mod structure_check;
 pub mod ticket;
 pub mod types;
 pub mod validate;
