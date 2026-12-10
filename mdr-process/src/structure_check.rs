@@ -565,6 +565,26 @@ mod tests {
     }
 
     #[test]
+    fn zenodo_13880099s_run_together_coordinates_are_refused() {
+        // The released CPEB4_400_293_60.pdb (Zenodo 13880099, cmtraj/):
+        // no asterisks, values too wide run into each other. 8 columns at
+        // a time they read as y = -1217.50, z = 4525.000: wrong, silently.
+        let pdb = "ATOM      1  B     B A   0    -2338.75-1251.25-1120.62  1.00  0.00  \n\
+                   ATOM      2  B     B A   1     253.906-1217.504525.000  1.00  0.00  \n";
+        let r = check(pdb, None);
+        assert_eq!(r.errors.len(), 1, "{r:?}");
+        assert!(r.errors[0].starts_with("s.pdb: 2 of 2 atoms"), "{r:?}");
+        assert!(
+            r.errors[0].contains("line 1: columns 31-38 hold \"-2338.75\""),
+            "{r:?}"
+        );
+        assert!(
+            r.errors[0].contains("line 2: columns 39-46 hold \"-1217.50\""),
+            "{r:?}"
+        );
+    }
+
+    #[test]
     fn a_short_line_is_refused() {
         let pdb = "ATOM      1  CA  ALA A   1       1.000   2.000\n";
         let r = check(pdb, None);
