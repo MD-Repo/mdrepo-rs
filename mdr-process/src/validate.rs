@@ -1,3 +1,4 @@
+use crate::structure_check;
 use anyhow::{Result, anyhow, bail};
 use libmdrepo::metadata::{self, Meta, MetaCheckOptions};
 use log::{debug, warn};
@@ -300,7 +301,35 @@ pub fn validate_meta(
         errors.push("All local files are empty!".to_string());
     }
 
+    errors.extend(check_submitted_pdb(dir, meta));
+
     Ok(errors)
+}
+
+// --------------------------------------------------
+/// A submitted PDB structure must hold whole data: every coordinate in its
+/// columns, and the topology's atoms (see `structure_check`). Its errors
+/// are returned; its warnings are logged, as the metadata's are. Missing
+/// files were reported above, so they are skipped here.
+fn check_submitted_pdb(dir: &Path, meta: &Meta) -> Vec<String> {
+    let structure = dir.join(&meta.structure_file_name);
+    let is_pdb = Path::new(&meta.structure_file_name)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("pdb"));
+    if !is_pdb || !structure.is_file() {
+        return vec![];
+    }
+    let topology = dir.join(&meta.topology_file_name);
+    let topology = topology.is_file().then_some(topology.as_path());
+    match structure_check::check_pdb(&structure, topology) {
+        Ok(report) => {
+            for w in &report.warnings {
+                warn!("Structure warning: {w}");
+            }
+            report.errors
+        }
+        Err(e) => vec![format!("{e:#}")],
+    }
 }
 
 #[cfg(test)]
