@@ -1,6 +1,6 @@
 [package]
 name = "mdr-process"
-version = "0.46.0"
+version = "0.46.1"
 edition = "2024"
 
 [dependencies]
@@ -13,6 +13,7 @@ csv = "1.4.0"
 diesel = { version = "2.2", features = ["postgres"] }
 dotenvy = "0.15.7"
 env_logger = "0.11.8"
+flate2 = "1.1"
 libmdrepo = { path = "../libmdrepo" }
 mdr-db = { path = "../mdr-db" }
 log = "0.4.29"

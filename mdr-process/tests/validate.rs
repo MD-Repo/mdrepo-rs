@@ -227,3 +227,155 @@ fn an_empty_structure_is_refused() -> Result<()> {
     );
     Ok(())
 }
+
+// --- a submitted mmCIF structure (mdrepo-rs#141 part 1) ---
+
+/// A one-atom mmCIF (label_* only) whose x is `x`
+fn one_atom_mmcif(x: &str) -> String {
+    format!(
+        "data_s\n#\nloop_\n_atom_site.group_PDB\n_atom_site.id\n\
+         _atom_site.label_atom_id\n_atom_site.label_comp_id\n\
+         _atom_site.label_asym_id\n_atom_site.label_seq_id\n\
+         _atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n\
+         ATOM 1 N ALA A 1 {x} 0.0 0.0\n#\n"
+    )
+}
+
+fn gzip(text: &str) -> Result<Vec<u8>> {
+    use std::io::Write;
+    let mut e = flate2::write::GzEncoder::new(vec![], flate2::Compression::default());
+    e.write_all(text.as_bytes())?;
+    Ok(e.finish()?)
+}
+
+/// `validate --agent-imported` on the agent's files with the structure
+/// declared as `name` (holding `bytes`) and the psf replaced
+fn validate_mmcif(name: &str, bytes: &[u8], psf_text: &str) -> Result<String> {
+    let dir = agent_dir(GROMACS)?;
+    let toml = dir.path().join("mdrepo-metadata.toml");
+    let text = std::fs::read_to_string(&toml)?.replace(
+        "structure_file_name = \"6-chol_PC.pdb\"",
+        &format!("structure_file_name = \"{name}\""),
+    );
+    assert!(text.contains(name));
+    std::fs::write(&toml, text)?;
+    std::fs::remove_file(dir.path().join("6-chol_PC.pdb"))?;
+    std::fs::write(dir.path().join(name), bytes)?;
+    std::fs::write(dir.path().join("6-chol_PC.psf"), psf_text)?;
+    validate(&["--agent-imported"], &dir)
+}
+
+#[test]
+fn a_whole_mmcif_passes() -> Result<()> {
+    if !have_uv() {
+        eprintln!("skipped: no uv");
+        return Ok(());
+    }
+    // a coordinate no PDB can hold
+    for name in ["6-chol_PC.cif", "6-chol_PC.mmcif"] {
+        let stdout =
+            validate_mmcif(name, one_atom_mmcif("12345.678").as_bytes(), &psf(1))?;
+        assert!(passed(&stdout), "{name}: {stdout}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_gzipped_mmcif_passes() -> Result<()> {
+    if !have_uv() {
+        eprintln!("skipped: no uv");
+        return Ok(());
+    }
+    for name in ["6-chol_PC.cif.gz", "6-chol_PC.mmcif.gz"] {
+        let stdout = validate_mmcif(name, &gzip(&one_atom_mmcif("1.0"))?, &psf(1))?;
+        assert!(passed(&stdout), "{name}: {stdout}");
+    }
+    Ok(())
+}
+
+#[test]
+fn an_mmcif_and_topology_of_different_sizes_are_refused() -> Result<()> {
+    if !have_uv() {
+        eprintln!("skipped: no uv");
+        return Ok(());
+    }
+    let stdout =
+        validate_mmcif("6-chol_PC.cif.gz", &gzip(&one_atom_mmcif("1.0"))?, &psf(2))?;
+    assert!(!passed(&stdout), "{stdout}");
+    assert!(
+        stdout.contains(
+            "6-chol_PC.cif.gz has 1 atoms (in its first model) but 6-chol_PC.psf has 2"
+        ),
+        "{stdout}"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_mmcif_coordinate_that_is_not_a_number_is_refused() -> Result<()> {
+    if !have_uv() {
+        eprintln!("skipped: no uv");
+        return Ok(());
+    }
+    let stdout =
+        validate_mmcif("6-chol_PC.cif", one_atom_mmcif("?").as_bytes(), &psf(1))?;
+    assert!(!passed(&stdout), "{stdout}");
+    assert!(
+        stdout.contains(
+            "6-chol_PC.cif: 1 of 1 atoms have a coordinate that is not a number"
+        ),
+        "{stdout}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_small_molecule_cif_is_refused() -> Result<()> {
+    if !have_uv() {
+        eprintln!("skipped: no uv");
+        return Ok(());
+    }
+    let cif = "data_x\nloop_\n_atom_site_label\n_atom_site_fract_x\nC1 0.1\n";
+    let stdout = validate_mmcif("6-chol_PC.cif", cif.as_bytes(), &psf(1))?;
+    assert!(!passed(&stdout), "{stdout}");
+    assert!(
+        stdout.contains("small-molecule CIF, not an mmCIF"),
+        "{stdout}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_gz_that_is_not_gzip_is_refused() -> Result<()> {
+    if !have_uv() {
+        eprintln!("skipped: no uv");
+        return Ok(());
+    }
+    let stdout = validate_mmcif(
+        "6-chol_PC.cif.gz",
+        one_atom_mmcif("1.0").as_bytes(),
+        &psf(1),
+    )?;
+    assert!(!passed(&stdout), "{stdout}");
+    assert!(
+        stdout.contains("could not decompress 6-chol_PC.cif.gz"),
+        "{stdout}"
+    );
+    Ok(())
+}
+
+#[test]
+fn another_gzipped_structure_is_still_refused() -> Result<()> {
+    if !have_uv() {
+        eprintln!("skipped: no uv");
+        return Ok(());
+    }
+    let stdout =
+        validate_mmcif("6-chol_PC.pdb.gz", &gzip(&one_atom_pdb("0.000"))?, &psf(1))?;
+    assert!(!passed(&stdout), "{stdout}");
+    assert!(
+        stdout.contains("\".gz\" is not a structure format"),
+        "{stdout}"
+    );
+    Ok(())
+}

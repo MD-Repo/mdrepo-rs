@@ -520,12 +520,20 @@ impl Meta {
                     .map(|e| e.to_string_lossy().to_lowercase())
             });
 
-            if !has_coords.any(|e| matches!(e.as_str(), "tpr" | "gro")) {
+            // An mmCIF counts only as the structure file: processing turns
+            // that one (`--coord`) into a .gro for grompp, and no other
+            // (mdrepo-rs#141 part 1)
+            let structure_is_mmcif = constants::is_mmcif(&self.structure_file_name);
+
+            if !structure_is_mmcif
+                && !has_coords.any(|e| matches!(e.as_str(), "tpr" | "gro"))
+            {
                 found.push(Finding::error(
                     Some("topology_file_name"),
                     "gromacs_top_needs_coordinates",
                     "topology_file_name: GROMACS topology \".top\" file requires \
-                    a \".tpr\" or \".gro\" among the declared files",
+                    a \".tpr\" or \".gro\" among the declared files, or an \
+                    mmCIF structure file",
                 ));
             }
         }
@@ -670,11 +678,9 @@ impl Meta {
     /// entirely -- that is already reported by `check_file_extensions`, so
     /// there is nothing useful to add here.
     fn format_combination(&self) -> Option<FormatCombination> {
-        let ext_of = |filename: &str| -> Option<String> {
-            Path::new(filename)
-                .extension()
-                .map(|e| e.to_string_lossy().to_string())
-        };
+        // `a.cif.gz` is judged as `cif` (constants::format_ext)
+        let ext_of =
+            |filename: &str| -> Option<String> { constants::format_ext(filename) };
 
         let structure_ext = ext_of(&self.structure_file_name)?;
         let topology_ext = ext_of(&self.topology_file_name)?;
@@ -3311,7 +3317,8 @@ mod tests {
 /// mdrepo-rs#46; Ken's decisions of 2026-10-29 and 2026-11-05).
 #[cfg(test)]
 mod agent_import_tests {
-    use super::{Finding, Level, Meta, MetaCheckOptions};
+    use super::{AdditionalFile, Finding, Level, Meta, MetaCheckOptions};
+    use crate::constants;
 
     const PERSON: Option<MetaCheckOptions> = None;
     const AGENT: Option<MetaCheckOptions> = Some(MetaCheckOptions {
@@ -3673,18 +3680,158 @@ mod agent_import_tests {
         assert!(of_level(&found, Level::Warning).is_empty());
     }
 
-    #[test]
-    fn an_mmcif_structure_is_not_yet_processable_for_an_agent() {
-        // No engine lists cif/mmcif (2026-11-05 test: ParmEd needs auth_*
-        // columns); this pins the refusal until mmCIF structures are added
-        let meta = with_files("a.cif", "a.psf", "a.xtc");
-        let found = meta.findings(AGENT);
-        assert!(
-            found.iter().any(|f| f.level == Level::Error
-                && f.code == "unprocessable_format"
-                && f.field.as_deref() == Some("structure_file_name")),
-            "{found:?}"
+    // --- mmCIF structures (mdrepo-rs#141 part 1) ---
+
+    /// A person declaring `software` with these files: (errors, warnings)
+    fn declared(
+        structure: &str,
+        topology: &str,
+        trajectory: &str,
+        software: &str,
+    ) -> (Vec<String>, Vec<String>) {
+        let meta = with_software(
+            with_files(structure, topology, trajectory),
+            Some((software, "2024")),
         );
+        let found = meta.findings(PERSON);
+        let owned = |v: Vec<&str>| v.into_iter().map(String::from).collect();
+        (
+            owned(codes(&found, Level::Error)),
+            owned(codes(&found, Level::Warning)),
+        )
+    }
+
+    #[test]
+    fn every_engine_accepts_an_mmcif_structure() {
+        for (engine, fmt) in constants::ENGINE_FILE_FORMATS.iter() {
+            for ext in ["cif", "mmcif"] {
+                assert!(fmt.structure.contains(&ext), "{engine} lacks {ext}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_mmcif_matches_each_engines_own_set() {
+        for (structure, topology, trajectory, engine) in [
+            ("a.cif", "a.prmtop", "a.nc", "AMBER"),
+            ("a.mmcif", "a.psf", "a.dcd", "CHARMM"),
+            ("a.cif", "a.psf", "a.dcd", "NAMD"),
+            ("a.mmcif", "a.top", "a.xtc", "GROMACS"),
+            ("a.cif", "a.tpr", "a.trr", "GROMACS"),
+            ("a.cif", "a.psf", "a.xtc", "ACEMD"),
+            ("a.mmcif", "a.gro", "a.xtc", "SPONGE"),
+        ] {
+            let meta = with_software(
+                with_files(structure, topology, trajectory),
+                Some((engine, "1")),
+            );
+            let combo = meta.format_combination().unwrap();
+            assert!(
+                combo.matched_engines.contains(&engine),
+                "{structure} {topology} {trajectory}: {:?}",
+                combo.matched_engines
+            );
+        }
+    }
+
+    #[test]
+    fn an_mmcif_structure_is_processable_for_an_agent() {
+        // refused until mdrepo-rs#141 part 1: no engine listed cif/mmcif
+        for name in [
+            "a.cif",
+            "a.mmcif",
+            "a.cif.gz",
+            "a.mmcif.gz",
+            "A.CIF",
+            "A.CIF.GZ",
+        ] {
+            let meta = with_files(name, "a.psf", "a.xtc");
+            let found = meta.findings(AGENT);
+            assert!(
+                of_level(&found, Level::Error).is_empty(),
+                "{name}: {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_gzipped_mmcif_is_judged_by_the_extension_inside() {
+        let meta = with_files("a.cif.gz", "a.prmtop", "a.nc");
+        let combo = meta.format_combination().unwrap();
+        assert_eq!(combo.structure_ext, "cif");
+        assert_eq!(combo.matched_engines, vec!["AMBER"]);
+    }
+
+    #[test]
+    fn a_person_declaring_gromacs_may_give_an_mmcif() {
+        for structure in ["a.cif", "a.mmcif.gz"] {
+            for topology in ["a.top", "a.tpr"] {
+                let (errors, warnings) =
+                    declared(structure, topology, "a.xtc", "GROMACS");
+                assert!(errors.is_empty(), "{structure} {topology}: {errors:?}");
+                assert!(warnings.is_empty(), "{structure} {topology}: {warnings:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_mmcif_structure_gives_a_top_its_coordinates() {
+        // processing writes a .gro from it for grompp
+        let meta = with_files("conf.mmcif", "topol.top", "traj.xtc");
+        for opts in [PERSON, AGENT] {
+            assert!(meta.findings(opts).is_empty(), "{:?}", meta.findings(opts));
+        }
+    }
+
+    #[test]
+    fn an_mmcif_elsewhere_does_not_give_a_top_coordinates() {
+        // only the structure file is converted; an additional .cif is not
+        let mut meta = with_files("conf.pdb", "topol.top", "traj.xtc");
+        meta.additional_files = Some(vec![AdditionalFile {
+            file_name: "conf.cif".into(),
+            file_type: "Other".into(),
+            description: None,
+        }]);
+        let errors = codes(&meta.findings(PERSON), Level::Error)
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>();
+        assert_eq!(errors, vec!["gromacs_top_needs_coordinates"]);
+    }
+
+    #[test]
+    fn custom_accepts_an_mmcif_both_ways() {
+        // refused for CUSTOM since mdr-meta 0.3.31 (formats_processable)
+        for name in ["a.cif", "a.mmcif.gz"] {
+            let meta = with_software(
+                with_files(name, "a.prmtop", "a.dcd"),
+                Some(("CUSTOM", "NA")),
+            );
+            assert!(
+                meta.findings(PERSON).is_empty(),
+                "{:?}",
+                meta.findings(PERSON)
+            );
+            assert!(
+                meta.findings(AGENT).is_empty(),
+                "{:?}",
+                meta.findings(AGENT)
+            );
+        }
+    }
+
+    #[test]
+    fn only_an_mmcif_may_be_gzipped() {
+        for name in ["a.pdb.gz", "a.gz", "a.gro.gz", "a.cif.bz2", "a.cif.zip"] {
+            let meta = with_files(name, "a.psf", "a.xtc");
+            let found = meta.findings(AGENT);
+            assert!(
+                found.iter().any(|f| f.level == Level::Error
+                    && f.code == "unprocessable_format"
+                    && f.field.as_deref() == Some("structure_file_name")),
+                "{name}: {found:?}"
+            );
+        }
     }
 
     #[test]
@@ -3728,8 +3875,10 @@ mod agent_import_tests {
 
     #[test]
     fn custom_files_processing_cannot_read_are_errors_both_ways() {
-        let mut meta =
-            with_software(with_files("a.cif", "a.xyz", "a.h5"), Some(("CUSTOM", "NA")));
+        let mut meta = with_software(
+            with_files("a.mol2", "a.xyz", "a.h5"),
+            Some(("CUSTOM", "NA")),
+        );
         meta.trajectory_file_names.push("a.boo".to_string());
         for opts in [PERSON, AGENT] {
             let found = meta.findings(opts);

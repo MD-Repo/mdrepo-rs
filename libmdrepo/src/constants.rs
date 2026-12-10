@@ -154,6 +154,14 @@ pub const VALID_WATER_MODEL: &[&str] = &[
 // a hand-maintained union of this same information, which is exactly how
 // ticket 1997 broke -- `rst7` existed in one list and needed to exist in
 // another. See `Meta::check`'s combination check in metadata.rs.
+//
+// Every engine accepts an mmCIF structure (`cif`, `mmcif`; mdrepo-rs#141
+// part 1, Ken 2026-12-10), so a system the PDB format cannot hold -- a
+// coordinate past 9999.999 A, more than 99,999 atoms, a name past four
+// characters -- can still be submitted. No engine writes one, which is why
+// it is not an engine tell; the conversion step reads it
+// (simulation-processing `submitted_mmcif.py`), making a .gro for GROMACS.
+// Either may be gzipped: see `format_ext`.
 pub struct EngineFileFormats {
     pub topology: &'static [&'static str],
     pub structure: &'static [&'static str],
@@ -183,7 +191,10 @@ pub static ENGINE_FILE_FORMATS: Lazy<BTreeMap<&'static str, EngineFileFormats>> 
                 "AMBER",
                 EngineFileFormats {
                     topology: &["prmtop", "parm7", "top"],
-                    structure: &["inpcrd", "rst7", "restrt", "rst", "ncrst", "pdb"],
+                    structure: &[
+                        "inpcrd", "rst7", "restrt", "rst", "ncrst", "pdb", "cif",
+                        "mmcif",
+                    ],
                     trajectory: trajectory(&["nc", "netcdf", "mdcrd", "crd", "trj"]),
                 },
             ),
@@ -191,7 +202,7 @@ pub static ENGINE_FILE_FORMATS: Lazy<BTreeMap<&'static str, EngineFileFormats>> 
                 "CHARMM",
                 EngineFileFormats {
                     topology: &["psf", "prm", "par", "rtf", "str"],
-                    structure: &["pdb", "crd", "cor", "coor"],
+                    structure: &["pdb", "crd", "cor", "coor", "cif", "mmcif"],
                     trajectory: trajectory(&["dcd"]),
                 },
             ),
@@ -199,7 +210,7 @@ pub static ENGINE_FILE_FORMATS: Lazy<BTreeMap<&'static str, EngineFileFormats>> 
                 "NAMD",
                 EngineFileFormats {
                     topology: &["psf", "prm", "par", "rtf", "str"],
-                    structure: &["pdb", "crd", "cor", "coor"],
+                    structure: &["pdb", "crd", "cor", "coor", "cif", "mmcif"],
                     trajectory: trajectory(&["dcd"]),
                 },
             ),
@@ -207,7 +218,7 @@ pub static ENGINE_FILE_FORMATS: Lazy<BTreeMap<&'static str, EngineFileFormats>> 
                 "GROMACS",
                 EngineFileFormats {
                     topology: &["top", "itp", "tpr"],
-                    structure: &["gro", "pdb", "g96", "tpr"],
+                    structure: &["gro", "pdb", "g96", "tpr", "cif", "mmcif"],
                     trajectory: trajectory(&["xtc", "trr", "edr"]),
                 },
             ),
@@ -215,7 +226,7 @@ pub static ENGINE_FILE_FORMATS: Lazy<BTreeMap<&'static str, EngineFileFormats>> 
                 "ACEMD",
                 EngineFileFormats {
                     topology: &["psf"],
-                    structure: &["pdb"],
+                    structure: &["pdb", "cif", "mmcif"],
                     trajectory: trajectory(&["xtc"]),
                 },
             ),
@@ -223,7 +234,7 @@ pub static ENGINE_FILE_FORMATS: Lazy<BTreeMap<&'static str, EngineFileFormats>> 
                 "SPONGE",
                 EngineFileFormats {
                     topology: &["gro"],
-                    structure: &["pdb"],
+                    structure: &["pdb", "cif", "mmcif"],
                     trajectory: trajectory(&["xtc"]),
                 },
             ),
@@ -243,6 +254,34 @@ fn union_exts<'a>(
     exts.sort_unstable();
     exts.dedup();
     exts
+}
+
+/// The mmCIF structure extensions, the only ones accepted gzipped
+pub const MMCIF_EXTS: &[&str] = &["cif", "mmcif"];
+
+/// The extension a file's format is judged by: its own, except that a
+/// gzipped mmCIF (`a.cif.gz`, `a.mmcif.gz`) is judged by the one inside.
+/// Any other `.gz` stays `gz`, which no engine lists, so it is refused as
+/// a format processing cannot read. None when there is no extension.
+pub fn format_ext(filename: &str) -> Option<String> {
+    let path = std::path::Path::new(filename);
+    let ext = path.extension()?.to_string_lossy().to_string();
+    if ext.eq_ignore_ascii_case("gz")
+        && let Some(inner) = path
+            .file_stem()
+            .and_then(|stem| std::path::Path::new(stem).extension())
+            .map(|e| e.to_string_lossy().to_string())
+        && MMCIF_EXTS.iter().any(|m| m.eq_ignore_ascii_case(&inner))
+    {
+        return Some(inner);
+    }
+    Some(ext)
+}
+
+/// True for an mmCIF structure file name, gzipped or not
+pub fn is_mmcif(filename: &str) -> bool {
+    format_ext(filename)
+        .is_some_and(|ext| MMCIF_EXTS.iter().any(|m| m.eq_ignore_ascii_case(&ext)))
 }
 
 pub static TRAJECTORY_FILE_EXTS: Lazy<Vec<&'static str>> =
@@ -365,6 +404,48 @@ pub const UPLOADED_FILE_DESCRIPTION_MAX_CHARS: usize = 1000;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn format_ext_is_the_extension() {
+        assert_eq!(format_ext("a.pdb").as_deref(), Some("pdb"));
+        assert_eq!(format_ext("dir.x/a.PDB").as_deref(), Some("PDB"));
+        assert_eq!(format_ext("a"), None);
+        assert_eq!(format_ext(""), None);
+    }
+
+    #[test]
+    fn format_ext_looks_inside_a_gzipped_mmcif() {
+        assert_eq!(format_ext("a.cif.gz").as_deref(), Some("cif"));
+        assert_eq!(format_ext("a.mmcif.gz").as_deref(), Some("mmcif"));
+        assert_eq!(format_ext("A.MMCIF.GZ").as_deref(), Some("MMCIF"));
+        assert_eq!(format_ext("x/b.c.cif.Gz").as_deref(), Some("cif"));
+    }
+
+    #[test]
+    fn format_ext_leaves_any_other_gz_alone() {
+        for name in ["a.pdb.gz", "a.gz", "a.xtc.gz", "cif.gz"] {
+            assert_eq!(format_ext(name).as_deref(), Some("gz"), "{name}");
+        }
+        // a hidden file's name has no extension
+        assert_eq!(format_ext(".gz"), None);
+    }
+
+    #[test]
+    fn is_mmcif_names() {
+        for name in ["a.cif", "a.mmcif", "a.cif.gz", "a.mmcif.gz", "A.CIF"] {
+            assert!(is_mmcif(name), "{name}");
+        }
+        for name in ["a.pdb", "a.gz", "a.pdb.gz", "cif", "a.cif.bz2", ""] {
+            assert!(!is_mmcif(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_structure_list_has_mmcif_once() {
+        for ext in MMCIF_EXTS {
+            assert_eq!(STRUCTURE_FILE_EXTS.iter().filter(|e| *e == ext).count(), 1);
+        }
+    }
 
     #[test]
     fn max_file_size_is_40_gib() {

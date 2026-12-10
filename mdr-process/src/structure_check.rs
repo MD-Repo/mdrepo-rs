@@ -25,9 +25,10 @@
 //! Topologies this does not read (GROMACS .top/.tpr, CHARMM rtf/prm and
 //! the rest) are not compared; processing compares them (grompp, cpptraj).
 
+use crate::mmcif_read;
 use crate::output_checks::{self, Atom};
 use anyhow::{Context, Result, anyhow, bail};
-use std::{fs, path::Path};
+use std::{fs, io::Read, ops::ControlFlow, path::Path};
 
 /// What the check found; errors refuse the upload, warnings are logged
 #[derive(Debug, Default, PartialEq)]
@@ -280,7 +281,7 @@ pub fn check_pdb_text(
     topology: Option<&[Atom]>,
     names: (&str, &str),
 ) -> StructureReport {
-    let (pdb_name, top_name) = names;
+    let pdb_name = names.0;
     let mut report = StructureReport::default();
 
     let mut records: Vec<(usize, &str)> = vec![];
@@ -320,32 +321,66 @@ pub fn check_pdb_text(
         ));
     }
 
-    let Some(top) = topology else {
-        return report;
-    };
-    if top.len() != records.len() {
+    if let Some(top) = topology {
+        let sites: Vec<Site> = records
+            .iter()
+            .map(|&(num, line)| {
+                let (name, resname) = pdb_names(line);
+                Site {
+                    at: format!("line {num}"),
+                    name,
+                    resname,
+                }
+            })
+            .collect();
+        compare_with_topology(&mut report, &sites, top, names);
+    }
+    report
+}
+
+// --------------------------------------------------
+/// One atom of a submitted structure, as the topology comparison sees it
+struct Site {
+    /// Where it is, for a message: "line 12" in a PDB, "atom 12" in an mmCIF
+    at: String,
+    name: String,
+    resname: String,
+}
+
+/// Compare a structure's atoms with the topology's, in order: a different
+/// count is an error; different atom names a warning, or an error when
+/// more than half differ; different residue names a warning. `names` are
+/// the two files' names, for the messages.
+fn compare_with_topology(
+    report: &mut StructureReport,
+    sites: &[Site],
+    top: &[Atom],
+    names: (&str, &str),
+) {
+    let (file_name, top_name) = names;
+    if top.len() != sites.len() {
         report.errors.push(format!(
-            "{pdb_name} has {} atoms (in its first model) but {top_name} has {}",
-            records.len(),
+            "{file_name} has {} atoms (in its first model) but {top_name} has {}",
+            sites.len(),
             top.len()
         ));
-        return report;
+        return;
     }
 
     let mut atom_diffs: Vec<String> = vec![];
     let mut residue_diffs: Vec<String> = vec![];
-    for (&(num, line), atom) in records.iter().zip(top) {
-        let (name, resname) = pdb_names(line);
-        if !same_atom_name(&name, &atom.name) {
+    for (site, atom) in sites.iter().zip(top) {
+        let at = &site.at;
+        if !same_atom_name(&site.name, &atom.name) {
             atom_diffs.push(format!(
-                "line {num}: atom {name:?}, {top_name} {:?}",
-                atom.name
+                "{at}: atom {:?}, {top_name} {:?}",
+                site.name, atom.name
             ));
         }
-        if !same_residue_name(&resname, &atom.resname) {
+        if !same_residue_name(&site.resname, &atom.resname) {
             residue_diffs.push(format!(
-                "line {num}: residue {resname:?}, {top_name} {:?}",
-                atom.resname
+                "{at}: residue {:?}, {top_name} {:?}",
+                site.resname, atom.resname
             ));
         }
     }
@@ -361,32 +396,31 @@ pub fn check_pdb_text(
             if diffs.len() > QUOTED { "; ..." } else { "" }
         )
     };
-    if atom_diffs.len() * 2 > records.len() {
+    if atom_diffs.len() * 2 > sites.len() {
         report.errors.push(format!(
-            "{} of {} atom names in {pdb_name} differ from {top_name}, in \
+            "{} of {} atom names in {file_name} differ from {top_name}, in \
              order: the files do not describe the same atoms. {}",
             atom_diffs.len(),
-            records.len(),
+            sites.len(),
             quote(&atom_diffs)
         ));
     } else if !atom_diffs.is_empty() {
         report.warnings.push(format!(
-            "{} of {} atom names in {pdb_name} differ from {top_name}: {}",
+            "{} of {} atom names in {file_name} differ from {top_name}: {}",
             atom_diffs.len(),
-            records.len(),
+            sites.len(),
             quote(&atom_diffs)
         ));
     }
     if !residue_diffs.is_empty() {
         report.warnings.push(format!(
-            "{} of {} atoms' residue names in {pdb_name} differ from \
+            "{} of {} atoms' residue names in {file_name} differ from \
              {top_name}: {}",
             residue_diffs.len(),
-            records.len(),
+            sites.len(),
             quote(&residue_diffs)
         ));
     }
-    report
 }
 
 // --------------------------------------------------
@@ -394,15 +428,55 @@ pub fn check_pdb_text(
 /// check cannot read, or that will not parse, is a warning: processing
 /// judges it.
 pub fn check_pdb(pdb: &Path, topology: Option<&Path>) -> Result<StructureReport> {
+    let text = read_text(pdb)?;
+    Ok(with_topology(pdb, topology, &text, check_pdb_text))
+}
+
+// --------------------------------------------------
+/// Check a submitted mmCIF file (`.cif`, `.mmcif`, either gzipped) against
+/// its topology file, as [`check_pdb`] does a PDB
+pub fn check_mmcif(mmcif: &Path, topology: Option<&Path>) -> Result<StructureReport> {
+    let text = read_text(mmcif)?;
+    Ok(with_topology(mmcif, topology, &text, check_mmcif_text))
+}
+
+fn file_name(p: &Path) -> String {
+    p.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| p.display().to_string())
+}
+
+/// A file's text, decompressed when its name ends in `.gz`
+fn read_text(path: &Path) -> Result<String> {
     let bytes =
-        fs::read(pdb).with_context(|| format!("could not read {}", pdb.display()))?;
-    let text = String::from_utf8_lossy(&bytes);
-    let file_name = |p: &Path| {
-        p.file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| p.display().to_string())
+        fs::read(path).with_context(|| format!("could not read {}", path.display()))?;
+    let gzipped = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("gz"));
+    let bytes = if gzipped {
+        let mut out = vec![];
+        flate2::read::MultiGzDecoder::new(bytes.as_slice())
+            .read_to_end(&mut out)
+            .with_context(|| format!("could not decompress {}", file_name(path)))?;
+        out
+    } else {
+        bytes
     };
-    let pdb_name = file_name(pdb);
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// A check of a structure file's text: [`check_pdb_text`], [`check_mmcif_text`]
+type TextCheck = fn(&str, Option<&[Atom]>, (&str, &str)) -> StructureReport;
+
+/// Run a text check with the topology's atoms. A topology this check
+/// cannot read, or that will not parse, is a warning: processing judges it.
+fn with_topology(
+    structure: &Path,
+    topology: Option<&Path>,
+    text: &str,
+    check: TextCheck,
+) -> StructureReport {
+    let structure_name = file_name(structure);
     let mut unread = None;
     let atoms = match topology {
         None => None,
@@ -410,7 +484,8 @@ pub fn check_pdb(pdb: &Path, topology: Option<&Path>) -> Result<StructureReport>
             // A reader that found no atom section gives none: unread, not 0
             Ok(Some(atoms)) if atoms.is_empty() => {
                 unread = Some(format!(
-                    "{} was not compared with {pdb_name}: no atoms were found in it",
+                    "{} was not compared with {structure_name}: no atoms were \
+                     found in it",
                     file_name(top)
                 ));
                 None
@@ -418,7 +493,7 @@ pub fn check_pdb(pdb: &Path, topology: Option<&Path>) -> Result<StructureReport>
             Ok(atoms) => atoms,
             Err(e) => {
                 unread = Some(format!(
-                    "{} was not compared with {pdb_name}: it could not be \
+                    "{} was not compared with {structure_name}: it could not be \
                      read ({e})",
                     file_name(top)
                 ));
@@ -427,9 +502,169 @@ pub fn check_pdb(pdb: &Path, topology: Option<&Path>) -> Result<StructureReport>
         },
     };
     let top_name = topology.map(file_name).unwrap_or_default();
-    let mut report = check_pdb_text(&text, atoms.as_deref(), (&pdb_name, &top_name));
+    let mut report = check(text, atoms.as_deref(), (&structure_name, &top_name));
     report.warnings.extend(unread);
-    Ok(report)
+    report
+}
+
+// --------------------------------------------------
+/// The `_atom_site` columns the mmCIF check reads, found once per table
+struct MmcifColumns {
+    xyz: [Option<usize>; 3],
+    /// auth_* first: what processing (ParmEd) reads
+    atom: Option<usize>,
+    residue: Option<usize>,
+    chain: Option<usize>,
+    seq: Option<usize>,
+    model: Option<usize>,
+}
+
+impl MmcifColumns {
+    fn new(cols: &[&str]) -> Self {
+        let col = |name: &str| mmcif_read::column(cols, name);
+        let either = |a: &str, b: &str| col(a).or_else(|| col(b));
+        MmcifColumns {
+            xyz: [col("Cartn_x"), col("Cartn_y"), col("Cartn_z")],
+            atom: either("auth_atom_id", "label_atom_id"),
+            residue: either("auth_comp_id", "label_comp_id"),
+            chain: either("auth_asym_id", "label_asym_id"),
+            seq: either("auth_seq_id", "label_seq_id"),
+            model: col("pdbx_PDB_model_num"),
+        }
+    }
+
+    /// What is missing, as sentences; empty when the table is usable
+    fn missing(&self) -> Vec<String> {
+        let mut out = vec![];
+        let xyz: Vec<&str> = ["Cartn_x", "Cartn_y", "Cartn_z"]
+            .into_iter()
+            .zip(self.xyz)
+            .filter(|(_, i)| i.is_none())
+            .map(|(n, _)| n)
+            .collect();
+        if !xyz.is_empty() {
+            out.push(format!(
+                "_atom_site has no {} column{}",
+                xyz.join(", "),
+                if xyz.len() > 1 { "s" } else { "" }
+            ));
+        }
+        for (have, auth, label) in [
+            (self.atom, "auth_atom_id", "label_atom_id"),
+            (self.residue, "auth_comp_id", "label_comp_id"),
+            (self.chain, "auth_asym_id", "label_asym_id"),
+            (self.seq, "auth_seq_id", "label_seq_id"),
+        ] {
+            if have.is_none() {
+                out.push(format!("_atom_site has neither {auth} nor {label}"));
+            }
+        }
+        out
+    }
+}
+
+/// Check a submitted mmCIF's text, first model only: it must have an
+/// `_atom_site` table with coordinates that are numbers, and the names
+/// processing reads; then its atoms are compared with the topology's as a
+/// PDB's are. Coordinates have no column limits in an mmCIF, which is the
+/// reason to submit one, so only their being numbers is checked.
+pub fn check_mmcif_text(
+    text: &str,
+    topology: Option<&[Atom]>,
+    names: (&str, &str),
+) -> StructureReport {
+    let name = names.0;
+    let mut report = StructureReport::default();
+
+    let mut columns: Option<MmcifColumns> = None;
+    let mut first_model: Option<&str> = None;
+    let mut count = 0usize;
+    let mut bad = 0usize;
+    let mut quoted: Vec<String> = vec![];
+    let mut sites: Vec<Site> = vec![];
+
+    let read = mmcif_read::read_atom_site(text, |cols, row| {
+        let c = columns.get_or_insert_with(|| MmcifColumns::new(cols));
+        if !c.missing().is_empty() {
+            return ControlFlow::Break(());
+        }
+        if let Some(m) = c.model {
+            match first_model {
+                None => first_model = Some(row[m]),
+                Some(first) if first != row[m] => return ControlFlow::Break(()),
+                _ => {}
+            }
+        }
+        count += 1;
+        for (axis, i) in ["x", "y", "z"].iter().zip(c.xyz) {
+            let value = row[i.unwrap_or_default()];
+            if !value.parse::<f64>().is_ok_and(f64::is_finite) {
+                bad += 1;
+                if quoted.len() < QUOTED {
+                    quoted.push(format!("atom {count}: Cartn_{axis} is {value:?}"));
+                }
+                break;
+            }
+        }
+        if topology.is_some() {
+            let cell =
+                |i: Option<usize>| i.map(|i| row[i].to_string()).unwrap_or_default();
+            sites.push(Site {
+                at: format!("atom {count}"),
+                name: cell(c.atom),
+                resname: cell(c.residue),
+            });
+        }
+        ControlFlow::Continue(())
+    });
+
+    let cols = match read {
+        Err(e) => {
+            report
+                .errors
+                .push(format!("{name} is not a readable mmCIF: {e}"));
+            return report;
+        }
+        Ok(None) => {
+            report.errors.push(format!(
+                "{name} has no _atom_site table, so it holds no atoms{}",
+                if mmcif_read::looks_like_small_molecule_cif(text) {
+                    " (it looks like a small-molecule CIF, not an mmCIF)"
+                } else {
+                    ""
+                }
+            ));
+            return report;
+        }
+        Ok(Some(cols)) => cols,
+    };
+    let missing = columns
+        .unwrap_or_else(|| MmcifColumns::new(&cols))
+        .missing();
+    if !missing.is_empty() {
+        report
+            .errors
+            .extend(missing.into_iter().map(|m| format!("{name}: {m}")));
+        return report;
+    }
+    if count == 0 {
+        report
+            .errors
+            .push(format!("{name}: _atom_site has no atoms"));
+        return report;
+    }
+    if bad > 0 {
+        report.errors.push(format!(
+            "{name}: {bad} of {count} atoms have a coordinate that is not a \
+             number. {}{}",
+            quoted.join("; "),
+            if bad > QUOTED { "; ..." } else { "" }
+        ));
+    }
+    if let Some(top) = topology {
+        compare_with_topology(&mut report, &sites, top, names);
+    }
+    report
 }
 
 // --------------------------------------------------
@@ -965,5 +1200,312 @@ mod tests {
         fs::write(&pdb, bytes)?;
         assert!(check_pdb(&pdb, None)?.errors.is_empty());
         Ok(())
+    }
+
+    // --- a submitted mmCIF (mdrepo-rs#141 part 1) ---
+
+    const MM_COLS: &str = "loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.label_atom_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_seq_id
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+";
+
+    /// An mmCIF with label_* columns only, one row per (name, x)
+    fn mm(rows: &[(&str, &str)]) -> String {
+        let mut text = format!("data_s\n#\n{MM_COLS}");
+        for (i, (name, x)) in rows.iter().enumerate() {
+            text += &format!("ATOM {} {name} ALA A 1 {x} 2.0 3.0\n", i + 1);
+        }
+        text + "#\n"
+    }
+
+    fn ala_mm() -> String {
+        mm(&[("N", "1.0"), ("CA", "1.5"), ("C", "2.0")])
+    }
+
+    fn check_mm(text: &str, top: Option<&[Atom]>) -> StructureReport {
+        check_mmcif_text(text, top, ("s.cif", "s.psf"))
+    }
+
+    #[test]
+    fn a_clean_mmcif_passes() {
+        let r = check_mm(&ala_mm(), Some(&ala()));
+        assert_eq!(r, StructureReport::default());
+        assert_eq!(check_mm(&ala_mm(), None), StructureReport::default());
+    }
+
+    #[test]
+    fn what_a_pdb_cannot_hold_passes_in_an_mmcif() {
+        // a coordinate past 9999.999 and a 5-character name
+        let text = mm(&[("N", "12345.678"), ("CA", "-99999.5"), ("C12AB", "1e5")]);
+        let top = vec![atom("N", "ALA"), atom("CA", "ALA"), atom("C12AB", "ALA")];
+        assert_eq!(check_mm(&text, Some(&top)), StructureReport::default());
+    }
+
+    #[test]
+    fn a_coordinate_that_is_not_a_number_is_refused() {
+        let text = mm(&[("N", "1.0"), ("CA", "?"), ("C", "1.2.3")]);
+        let r = check_mm(&text, None);
+        assert_eq!(
+            r.errors,
+            vec![
+                "s.cif: 2 of 3 atoms have a coordinate that is not a number. \
+                 atom 2: Cartn_x is \"?\"; atom 3: Cartn_x is \"1.2.3\""
+            ]
+        );
+    }
+
+    #[test]
+    fn infinity_and_nan_are_not_coordinates() {
+        let r = check_mm(&mm(&[("N", "inf"), ("CA", "NaN")]), None);
+        assert!(r.errors[0].starts_with("s.cif: 2 of 2 atoms"), "{r:?}");
+    }
+
+    #[test]
+    fn many_bad_mmcif_atoms_are_counted_and_three_quoted() {
+        let rows: Vec<(&str, &str)> = (0..5).map(|_| ("CA", ".")).collect();
+        let r = check_mm(&mm(&rows), None);
+        assert!(r.errors[0].starts_with("s.cif: 5 of 5 atoms"), "{r:?}");
+        assert!(
+            r.errors[0].ends_with("atom 3: Cartn_x is \".\"; ..."),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn a_bad_y_or_z_is_named() {
+        let text = format!("data_s\n{MM_COLS}ATOM 1 N ALA A 1 1.0 2.0 ?\n");
+        let r = check_mm(&text, None);
+        assert!(r.errors[0].contains("atom 1: Cartn_z is \"?\""), "{r:?}");
+    }
+
+    #[test]
+    fn a_different_mmcif_atom_count_is_refused() {
+        let r = check_mm(&mm(&[("N", "1.0"), ("CA", "1.0")]), Some(&ala()));
+        assert_eq!(
+            r.errors,
+            vec!["s.cif has 2 atoms (in its first model) but s.psf has 3"]
+        );
+    }
+
+    #[test]
+    fn mmcif_names_are_compared_by_atom_number() {
+        let text = mm(&[("N", "1.0"), ("CB", "1.0"), ("C", "1.0")]);
+        let r = check_mm(&text, Some(&ala()));
+        assert!(r.errors.is_empty(), "{r:?}");
+        assert_eq!(
+            r.warnings,
+            vec![
+                "1 of 3 atom names in s.cif differ from s.psf: atom 2: atom \"CB\", s.psf \"CA\""
+            ]
+        );
+    }
+
+    #[test]
+    fn most_mmcif_names_different_is_refused() {
+        let text = mm(&[("X", "1.0"), ("Y", "1.0"), ("C", "1.0")]);
+        let r = check_mm(&text, Some(&ala()));
+        assert!(
+            r.errors[0].starts_with("2 of 3 atom names in s.cif differ"),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn auth_names_are_read_before_label_names() {
+        // processing (ParmEd) reads auth_*; label_* only fills a gap
+        let text = "data_s
+loop_
+_atom_site.id
+_atom_site.label_atom_id
+_atom_site.auth_atom_id
+_atom_site.label_comp_id
+_atom_site.auth_comp_id
+_atom_site.label_asym_id
+_atom_site.label_seq_id
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+1 XX N HOH ALA A 1 1 2 3
+";
+        let r = check_mm(text, Some(&[atom("N", "ALA")]));
+        assert_eq!(r, StructureReport::default());
+    }
+
+    #[test]
+    fn only_the_first_mmcif_model_is_checked() {
+        let text = "data_s
+loop_
+_atom_site.id
+_atom_site.label_atom_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_seq_id
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.pdbx_PDB_model_num
+1 N ALA A 1 1 2 3 1
+2 CA ALA A 1 1 2 3 1
+3 C ALA A 1 1 2 3 1
+1 N ALA A 1 ? ? ? 2
+2 CA ALA A 1 ? ? ? 2
+3 C ALA A 1 ? ? ? 2
+";
+        assert_eq!(check_mm(text, Some(&ala())), StructureReport::default());
+    }
+
+    #[test]
+    fn missing_coordinate_columns_are_refused() {
+        let text = "data_s\nloop_\n_atom_site.id\n_atom_site.label_atom_id\n\
+                    _atom_site.label_comp_id\n_atom_site.label_asym_id\n\
+                    _atom_site.label_seq_id\n_atom_site.Cartn_x\n1 N ALA A 1 1.0\n";
+        let r = check_mm(text, None);
+        assert_eq!(
+            r.errors,
+            vec!["s.cif: _atom_site has no Cartn_y, Cartn_z columns"]
+        );
+    }
+
+    #[test]
+    fn each_missing_name_column_pair_is_named() {
+        let text = "data_s\nloop_\n_atom_site.id\n_atom_site.Cartn_x\n\
+                    _atom_site.Cartn_y\n_atom_site.Cartn_z\n1 1 2 3\n";
+        let r = check_mm(text, None);
+        assert_eq!(
+            r.errors,
+            vec![
+                "s.cif: _atom_site has neither auth_atom_id nor label_atom_id",
+                "s.cif: _atom_site has neither auth_comp_id nor label_comp_id",
+                "s.cif: _atom_site has neither auth_asym_id nor label_asym_id",
+                "s.cif: _atom_site has neither auth_seq_id nor label_seq_id",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_loop_with_no_rows_has_no_atoms() {
+        let text = format!("data_s\n{MM_COLS}#\n");
+        let r = check_mm(&text, None);
+        assert_eq!(r.errors, vec!["s.cif: _atom_site has no atoms"]);
+    }
+
+    #[test]
+    fn no_atom_site_is_refused() {
+        let r = check_mm("data_s\n_cell.length_a 5.0\n", None);
+        assert_eq!(
+            r.errors,
+            vec!["s.cif has no _atom_site table, so it holds no atoms"]
+        );
+    }
+
+    #[test]
+    fn a_small_molecule_cif_is_called_that() {
+        let text = "data_x\nloop_\n_atom_site_label\n_atom_site_fract_x\nC1 0.1\n";
+        let r = check_mm(text, None);
+        assert!(
+            r.errors[0].ends_with("(it looks like a small-molecule CIF, not an mmCIF)")
+        );
+    }
+
+    #[test]
+    fn a_pdb_named_cif_is_refused() -> Result<()> {
+        let text = fs::read_to_string(sample1("ar.pdb"))?;
+        let r = check_mm(&text, None);
+        assert_eq!(
+            r.errors,
+            vec!["s.cif has no _atom_site table, so it holds no atoms"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_broken_mmcif_is_refused_with_the_reason() {
+        let text = format!("data_s\n{MM_COLS}ATOM 1 N ALA A 1 1.0 2.0\n");
+        let r = check_mm(&text, None);
+        assert_eq!(r.errors.len(), 1);
+        assert!(
+            r.errors[0]
+                .starts_with("s.cif is not a readable mmCIF: the _atom_site loop ends"),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn the_amber_sample_as_a_gzipped_mmcif_passes() -> Result<()> {
+        // ar.pdb's 3,953 atoms, written with mdr-process's mmCIF columns
+        let r = check_mmcif(&sample1("ar.mmcif.gz"), Some(&sample1("ar.prmtop")))?;
+        assert_eq!(r, StructureReport::default());
+        Ok(())
+    }
+
+    #[test]
+    fn the_amber_mmcif_against_a_shorter_topology_is_refused() -> Result<()> {
+        let text = read_text(&sample1("ar.mmcif.gz"))?;
+        let top = read_prmtop(&sample1("ar.prmtop"))?;
+        let r =
+            check_mmcif_text(&text, Some(&top[..3952]), ("ar.mmcif.gz", "ar.prmtop"));
+        assert_eq!(
+            r.errors,
+            vec![
+                "ar.mmcif.gz has 3953 atoms (in its first model) but ar.prmtop has 3952"
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_amber_mmcif_and_pdb_say_the_same() -> Result<()> {
+        let top = sample1("ar.prmtop");
+        let from_pdb = check_pdb(&sample1("ar.pdb"), Some(&top))?;
+        let from_mmcif = check_mmcif(&sample1("ar.mmcif.gz"), Some(&top))?;
+        assert_eq!(from_pdb, from_mmcif);
+        Ok(())
+    }
+
+    #[test]
+    fn a_plain_and_a_gzipped_mmcif_read_the_same() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let plain = d.path().join("ar.mmcif");
+        fs::write(&plain, read_text(&sample1("ar.mmcif.gz"))?)?;
+        let top = sample1("ar.prmtop");
+        assert_eq!(check_mmcif(&plain, Some(&top))?, StructureReport::default());
+        Ok(())
+    }
+
+    #[test]
+    fn a_gz_that_is_not_gzip_is_an_error() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let path = d.path().join("s.cif.gz");
+        fs::write(&path, ala_mm())?;
+        let err = check_mmcif(&path, None).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("could not decompress s.cif.gz"),
+            "{err:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_unread_topology_warns_for_an_mmcif_too() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let cif = d.path().join("s.cif");
+        let top = d.path().join("topol.top");
+        fs::write(&cif, ala_mm())?;
+        fs::write(&top, "[ moleculetype ]\n")?;
+        // a GROMACS .top is not read here: no comparison, no warning
+        assert_eq!(check_mmcif(&cif, Some(&top))?, StructureReport::default());
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_mmcif_is_an_error() {
+        assert!(check_mmcif(Path::new("/nonexistent/s.cif"), None).is_err());
     }
 }
