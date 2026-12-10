@@ -4,6 +4,28 @@ Notable user-facing changes to `mdr-meta`. Each entry here becomes the
 GitHub release note for that version (see `.github/workflows/release.yml`)
 -- write it before tagging, not after.
 
+## 0.3.33
+
+### The structure file may be an mmCIF
+
+Every engine, CUSTOM included, now accepts an mmCIF as
+`structure_file_name`: `.cif` or `.mmcif`, and either one gzipped
+(`.cif.gz`, `.mmcif.gz`). An mmCIF holds what the PDB format cannot: a
+coordinate past 9999.999 Å, more than 99,999 atoms, an atom name past four
+characters. A `.cif` was refused until now, for CUSTOM too since 0.3.31,
+because processing could not read one; it can now
+(https://github.com/MD-Repo/mdrepo-rs/issues/141).
+
+An mmCIF structure also gives a GROMACS `.top` its coordinates, as a `.gro`
+or `.tpr` does: processing makes a `.gro` from it.
+
+No other file may be gzipped: `a.pdb.gz` is still refused as `".gz" is not
+a structure format processing can read`.
+
+`mdr-meta gen` finds a `.cif`/`.mmcif` (gzipped or not) as the structure,
+but picks it only when the directory holds no other structure file, so a
+PDB entry fetched for reference is not taken for the simulated system.
+
 ## 0.3.32
 
 ### `mdr-meta upgrade` looks in MD-Repo/mdrepo-rs

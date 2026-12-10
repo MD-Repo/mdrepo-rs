@@ -3,7 +3,7 @@ use anyhow::{Result, bail};
 use libmdrepo::{
     constants::{
         ENGINE_FILE_FORMATS, EngineFileFormats, STRUCTURE_FILE_EXTS,
-        TOPOLOGY_FILE_EXTS, TRAJECTORY_FILE_EXTS, VALID_SOFTWARE,
+        TOPOLOGY_FILE_EXTS, TRAJECTORY_FILE_EXTS, VALID_SOFTWARE, format_ext, is_mmcif,
     },
     metadata::{AdditionalFile, Creator, Meta},
 };
@@ -72,9 +72,8 @@ pub fn generate(args: &GenArgs) -> Result<Meta> {
             continue;
         }
 
-        let ext = path
-            .extension()
-            .map_or("".to_string(), |val| val.to_string_lossy().to_string());
+        // `a.cif.gz` is classified as `cif`
+        let ext = format_ext(&file_name).unwrap_or_default();
 
         let file_type = classify_extension(&ext, engine_formats);
         let metadata = entry.metadata()?;
@@ -205,8 +204,12 @@ fn select_candidate(
             let mut candidates: Vec<_> =
                 files.iter().filter(|f| f.file_type == file_type).collect();
 
-            // To select the largest
-            candidates.sort_by_key(|f| f.size);
+            // To select the largest, but an mmCIF only when no other
+            // structure is there: a native file that holds the structure
+            // is better (Ken, 2026-12-10), and a directory can hold an
+            // mmCIF that is not the system at all (a PDB entry fetched
+            // for reference)
+            candidates.sort_by_key(|f| (!is_mmcif(&f.file_name), f.size));
 
             if let Some(file) = candidates.last() {
                 Ok(file.file_name.to_string())
@@ -236,6 +239,77 @@ mod tests {
             structure: None,
             topology: None,
         }
+    }
+
+    // --- mmCIF structures (mdrepo-rs#141 part 1) ---
+
+    #[test]
+    fn classify_mmcif_is_a_structure_for_every_engine() {
+        for (engine, fmt) in ENGINE_FILE_FORMATS.iter() {
+            for ext in ["cif", "mmcif"] {
+                assert_eq!(
+                    classify_extension(ext, Some(fmt)),
+                    FileType::Structure,
+                    "{engine} {ext}"
+                );
+            }
+        }
+        assert_eq!(classify_extension("cif", None), FileType::Structure);
+    }
+
+    /// The structure `gen` picks from a directory holding these files
+    fn picked_structure(software: &str, files: &[(&str, usize)]) -> String {
+        let dir = tempdir().unwrap();
+        for (name, size) in files {
+            fs::write(dir.path().join(name), "x".repeat(*size)).unwrap();
+        }
+        let meta = generate(&gen_args(software, Some(dir.path()))).unwrap();
+        meta.structure_file_name
+    }
+
+    #[test]
+    fn gen_finds_a_gzipped_mmcif() {
+        let files = [("sys.cif.gz", 10), ("sys.prmtop", 10), ("sys.nc", 10)];
+        assert_eq!(picked_structure("AMBER", &files), "sys.cif.gz");
+    }
+
+    #[test]
+    fn gen_prefers_a_native_structure_to_a_bigger_mmcif() {
+        let files = [
+            ("conf.gro", 10),
+            ("1abc.cif", 500),
+            ("topol.top", 10),
+            ("traj.xtc", 10),
+        ];
+        assert_eq!(picked_structure("GROMACS", &files), "conf.gro");
+    }
+
+    #[test]
+    fn gen_takes_the_largest_mmcif_when_there_is_nothing_else() {
+        let files = [
+            ("small.mmcif", 5),
+            ("big.cif", 50),
+            ("topol.psf", 10),
+            ("traj.dcd", 10),
+        ];
+        assert_eq!(picked_structure("NAMD", &files), "big.cif");
+    }
+
+    #[test]
+    fn gen_leaves_another_gz_as_an_additional_file() {
+        let dir = tempdir().unwrap();
+        for name in ["sys.pdb", "sys.pdb.gz", "sys.psf", "sys.dcd"] {
+            fs::write(dir.path().join(name), "x").unwrap();
+        }
+        let meta = generate(&gen_args("NAMD", Some(dir.path()))).unwrap();
+        assert_eq!(meta.structure_file_name, "sys.pdb");
+        let extra: Vec<_> = meta
+            .additional_files
+            .iter()
+            .flatten()
+            .map(|f| f.file_name.as_str())
+            .collect();
+        assert!(extra.contains(&"sys.pdb.gz"), "{extra:?}");
     }
 
     // --- classify_extension: unambiguous within a known engine ---

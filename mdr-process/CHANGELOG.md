@@ -11,6 +11,30 @@ Bump the version in `mdr-process/Cargo.toml` in the same PR as the change:
   database or iRODS, or in its command line;
 - **patch** (0.2.0 -> 0.2.1) for everything else.
 
+## 0.46.1 (unreleased)
+
+- **`validate` checks a submitted mmCIF structure** (mdrepo-rs#141 part
+  1). Every engine now accepts `.cif`/`.mmcif`, gzipped or not, as the
+  structure file (libmdrepo; see mdr-meta 0.3.33). The check reads the
+  first data block's `_atom_site` (new `mmcif_read`: quoted values, text
+  fields and comments handled, rows streamed, never collected) and, on the
+  first model:
+  - refuses a file with no `_atom_site` (saying so when it looks like a
+    small-molecule CIF), no `Cartn_x/y/z`, neither the `auth_*` nor the
+    `label_*` column of an atom name, residue name, chain or residue
+    number (processing's ParmEd step needs one of each), or no atoms;
+  - refuses a coordinate that is not a number (`?`, `.`, `inf`), naming
+    the atoms. There are no column limits to check: that is the reason to
+    submit an mmCIF;
+  - compares the atoms with the topology exactly as for a PDB (the same
+    function, now shared): a different count is refused, different names
+    warn, most atom names different is refused. Names are read from
+    `auth_*` first, as processing reads them.
+
+  A `.gz` that is not gzip is refused (`could not decompress`). Any other
+  gzipped structure (`a.pdb.gz`) is refused as before. Processing reads
+  the mmCIF from simulation-processing#69 on; merge that first.
+
 ## 0.46.0 (unreleased)
 
 - **`validate` checks a submitted PDB structure** (mmCIF-primary plan,
