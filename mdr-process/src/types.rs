@@ -1483,13 +1483,6 @@ pub struct CheckedLigand {
     pub inchi2: String,
     pub connectivity_layer: Option<String>,
 
-    /// Whether hydrogens less charge agree, so that the two differ by
-    /// protonation at most: true for an acid against its anion, false for
-    /// benzene against cyclohexane or NAD+ against NADH. `None` from a
-    /// compare_smiles.py that does not report it.
-    #[serde(default)]
-    pub same_hydrogens_less_charge: Option<bool>,
-
     /// Whether the two have the same heavy atoms, element by element; part
     /// of `same_connectivity` since review F4. `None` from a
     /// compare_smiles.py from before that, whose `same_connectivity` is the

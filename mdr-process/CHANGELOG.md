@@ -11,6 +11,23 @@ Bump the version in `mdr-process/Cargo.toml` in the same PR as the change:
   database or iRODS, or in its command line;
 - **patch** (0.2.0 -> 0.2.1) for everything else.
 
+## 0.47.0 (unreleased)
+
+Finishes 0.45.0 as the team decided on #107 (2026-11-19); this part was
+left off that PR by mistake.
+
+- **A hydrogen difference verifies in silence.** Protonation, a redox or a
+  saturation state (an acid for its carboxylate, NAD+ for NADH, octanoic for
+  octenoic acid): the declared ligand is accepted as declared and nothing is
+  said. 0.45.0's "Ligand [n] (...) has the heavy atoms and bonds of the
+  ligand in the structure but not its hydrogens ..." warning is gone; only a
+  heavy-atom mismatch ("Unable to verify ligand [n]") is reported. The first
+  inferred ligand that verifies is the match, as before 0.45.0.
+  `compare_smiles.py`'s `same_hydrogens_less_charge` is no longer read.
+- **An inferred peptide ligand is named by all its residues**, caps
+  included, however many: `md_ligand.name` is a text column. 0.45.0 cut a
+  name past eight residues to `...-... (n residues)`.
+
 ## 0.46.1 (unreleased)
 
 - **`validate` checks a submitted mmCIF structure** (mdrepo-rs#141 part
