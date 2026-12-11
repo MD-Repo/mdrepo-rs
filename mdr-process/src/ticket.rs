@@ -536,6 +536,7 @@ fn process_landing(
             blast_num_threads: args.blast_num_threads,
             transfer_threads: args.transfer_threads,
             ticket_id: Some(args.ticket_id as i64),
+            add_replicates_simulation_id: None,
         }),
     };
 

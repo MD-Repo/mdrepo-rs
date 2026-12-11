@@ -1,6 +1,6 @@
 [package]
 name = "mdr-process"
-version = "0.47.0"
+version = "0.48.0"
 edition = "2024"
 
 [dependencies]
@@ -28,6 +28,7 @@ sha1 = "0.11"
 strum = "0.28"
 strum_macros = "0.28"
 toml = "1"
+toml_edit = "0.22"
 validator = { version = "0.20.0", features = ["derive"] }
 which = "8.0.0"
 

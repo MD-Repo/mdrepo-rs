@@ -11,6 +11,7 @@ pub mod process;
 pub mod psf_elements;
 pub mod psf_writer;
 pub mod reference;
+pub mod replicates;
 pub mod reprocess;
 pub mod residue_formulas;
 pub mod sequence;

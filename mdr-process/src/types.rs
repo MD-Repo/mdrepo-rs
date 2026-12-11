@@ -420,6 +420,18 @@ pub struct ProcessArgs {
     #[arg(long, value_name = "SIMULATION_ID")]
     pub reprocess_simulation_id: Option<u64>,
 
+    /// Add this upload's trajectories to an existing simulation as more
+    /// replicates, keeping the ones it has. The upload must have the
+    /// simulation's topology, timestep, sampling frequency and temperature;
+    /// its other metadata and files are not used. The simulation is then
+    /// reprocessed with all of its trajectories.
+    #[arg(
+        long,
+        value_name = "SIMULATION_ID",
+        conflicts_with_all = ["reprocess_simulation_id", "replace_original_files", "out_dir"]
+    )]
+    pub add_replicates_simulation_id: Option<u64>,
+
     /// Allow missing PDB/Uniprot IDs in metadata
     #[arg(short, long)]
     pub no_id: bool,

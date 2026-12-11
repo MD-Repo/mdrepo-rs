@@ -3,8 +3,8 @@ use clap::Parser;
 use libmdrepo::metadata::MetaCheckOptions;
 use log::info;
 use mdr_process::{
-    backfill, backfill_declared, backfill_uniprot, output_checks, process, reprocess,
-    residue_formulas, sequence, ticket,
+    backfill, backfill_declared, backfill_uniprot, output_checks, process, replicates,
+    reprocess, residue_formulas, sequence, ticket,
     types::{Cli, Command, LogLevel},
     validate,
 };
@@ -66,7 +66,11 @@ fn run(args: Cli) -> Result<()> {
                 }
             }
 
-            process::process(args)?;
+            if args.add_replicates_simulation_id.is_some() {
+                replicates::add_replicates(args)?;
+            } else {
+                process::process(args)?;
+            }
             info!("Finished");
             Ok(())
         }

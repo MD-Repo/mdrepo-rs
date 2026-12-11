@@ -11,6 +11,40 @@ Bump the version in `mdr-process/Cargo.toml` in the same PR as the change:
   database or iRODS, or in its command line;
 - **patch** (0.2.0 -> 0.2.1) for everything else.
 
+## 0.48.0 (unreleased)
+
+- **`process --add-replicates-simulation-id <id> <dir>` adds an upload's
+  trajectories to an existing simulation as more replicates** (#145). Until
+  now a reprocess replaced the replicate set with what the new upload
+  named. It fetches the simulation's originals from iRODS, adds the
+  upload's trajectories to them and appends them to the TOML's
+  `trajectory_file_names`, then reprocesses the simulation from that
+  directory with `--replace-original-files`. The tarballs, the example
+  trajectory, the duration, RMSD/RMSF and `md_replicate` all cover every
+  replicate, and a later `reprocess` keeps the added ones, because the
+  stored TOML and `trajectories.tar` list them. The submitter's TOML is
+  edited with `toml_edit` (new dependency, already in the lock), which
+  changes only that array. Nothing is written until the upload has passed
+  these checks, and it is refused when:
+  - its own metadata is invalid;
+  - the simulation is a placeholder or deprecated;
+  - its `integration_timestep_fs`, `sampling_frequency_ps` or
+    `temperature_kelvin` differs from the simulation's. The engine
+    version and the run length are not compared, an open question on #144;
+  - one of its trajectories is byte-identical to one of the simulation's;
+  - its topology differs. Its first trajectory is processed twice, once
+    with its own structure and topology and once with the simulation's,
+    and the two must give the same `full.pdb` atoms (name, residue name,
+    chain, element, in order) and the same `full.psf` bonds. The check is
+    skipped when both files match the simulation's byte for byte. #144's
+    topology hash can replace this check once it is stored.
+
+  A name the simulation already has is numbered (`lam-00.xtc` becomes
+  `lam-00_2.xtc`). The simulation keeps its metadata, ticket and
+  `is_agent_imported`. The upload's other metadata and additional files
+  are not used. `reprocess` now fetches through the same function
+  (`reprocess::fetch_originals`).
+
 ## 0.47.0 (unreleased)
 
 Finishes 0.45.0 as the team decided on #107 (2026-11-19); this part was
