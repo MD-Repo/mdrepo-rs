@@ -1,6 +1,6 @@
 use crate::{
     process,
-    types::{ProcessArgs, ReprocessArgs},
+    types::{ProcessArgs, ReprocessArgs, Server},
 };
 use anyhow::{Result, anyhow, bail};
 use dotenvy::dotenv;
@@ -35,6 +35,45 @@ pub fn reprocess(args: &ReprocessArgs) -> Result<()> {
         fs::create_dir_all(data_dir)?;
     }
 
+    fetch_originals(&server, &mdrepo_id, data_dir)?;
+
+    process::process(&ProcessArgs {
+        input_dir: data_dir.clone(),
+        script_dir: None,
+        work_dir: Some(work_dir),
+        out_dir: None,
+        server,
+        reprocess_simulation_id: Some(simulation_id),
+        force: args.force,
+        no_id: true, // If it had no PDB/Uniprots before, let it stand
+        agent_imported: false,
+        dry_run: args.dry_run,
+        skip_output_checks: false,
+        replace_original_files: false,
+        blast_num_threads: args.blast_num_threads,
+        transfer_threads: args.transfer_threads,
+        ticket_id: None,
+        add_replicates_simulation_id: None,
+    })?;
+
+    if !args.dry_run && !args.preserve {
+        debug!(r#"Removing "{}""#, data_dir.display());
+        fs::remove_dir_all(data_dir)?;
+    }
+
+    Ok(())
+}
+
+// --------------------------------------------------
+/// Fetch a simulation's original files from iRODS into `data_dir`: its
+/// metadata TOML, structure, topology, every trajectory, and its additional
+/// files. A file already in `data_dir` is not fetched again. Returns the
+/// metadata as fetched.
+pub fn fetch_originals(
+    server: &Server,
+    mdrepo_id: &str,
+    data_dir: &Path,
+) -> Result<Meta> {
     let irods_dir =
         format!("/iplant/home/shared/mdrepo/{server}/release/{mdrepo_id}/original");
     let irods_dir = Path::new(&irods_dir);
@@ -73,7 +112,7 @@ pub fn reprocess(args: &ReprocessArgs) -> Result<()> {
         }
     }
 
-    if let Some(addl_files) = meta.additional_files {
+    if let Some(addl_files) = &meta.additional_files {
         for file in addl_files {
             irods_fetch(
                 &irods_dir.join(&file.file_name),
@@ -82,30 +121,7 @@ pub fn reprocess(args: &ReprocessArgs) -> Result<()> {
         }
     }
 
-    process::process(&ProcessArgs {
-        input_dir: data_dir.clone(),
-        script_dir: None,
-        work_dir: Some(work_dir),
-        out_dir: None,
-        server,
-        reprocess_simulation_id: Some(simulation_id),
-        force: args.force,
-        no_id: true, // If it had no PDB/Uniprots before, let it stand
-        agent_imported: false,
-        dry_run: args.dry_run,
-        skip_output_checks: false,
-        replace_original_files: false,
-        blast_num_threads: args.blast_num_threads,
-        transfer_threads: args.transfer_threads,
-        ticket_id: None,
-    })?;
-
-    if !args.dry_run && !args.preserve {
-        debug!(r#"Removing "{}""#, data_dir.display());
-        fs::remove_dir_all(data_dir)?;
-    }
-
-    Ok(())
+    Ok(meta)
 }
 
 // --------------------------------------------------
