@@ -72,7 +72,17 @@ pub fn update_metadata(args: &UpdateMetadataArgs) -> Result<()> {
         mdr_db::connect(&url).map_err(|e| anyhow!("Failed to connect: {e}"))?;
     let row = mdr_db::ops::get_simulation(&mut conn, sim_id)
         .map_err(|e| anyhow!("{mdrepo_id}: {e}"))?;
-    let refused = mismatches(&row, &new);
+    let mut refused = mismatches(&row, &new);
+    // Rows imported before the alias was recorded have none. The structure
+    // and topology the file names must then be among the simulation's
+    // uploaded files: an agent import names them after the system.
+    if row.alias.is_none() {
+        for name in [&new.structure_file_name, &new.topology_file_name] {
+            if mdr_db::ops::find_uploaded_file_id(&mut conn, sim_id, name)?.is_none() {
+                refused.push(format!("no uploaded file is named {name:?}"));
+            }
+        }
+    }
     if !refused.is_empty() {
         bail!(
             "{mdrepo_id}: {} describes another simulation, or changes what only \
@@ -159,10 +169,11 @@ pub fn update_metadata(args: &UpdateMetadataArgs) -> Result<()> {
 
 // --------------------------------------------------
 /// Where a metadata file disagrees with a row on what identifies the
-/// simulation or decided its processing.
+/// simulation or decided its processing. A row with no alias is checked by
+/// its uploaded file names instead, in [`update_metadata`].
 pub fn mismatches(row: &Simulation, meta: &Meta) -> Vec<String> {
     let mut out = vec![];
-    if row.alias != meta.alias {
+    if row.alias.is_some() && row.alias != meta.alias {
         out.push(format!(
             "alias is {:?} here, {:?} in the file",
             row.alias, meta.alias
@@ -338,6 +349,14 @@ description = "sd integrator"
             "{:?}",
             mismatches(&r, &meta)
         );
+    }
+
+    #[test]
+    fn a_row_without_an_alias_is_not_refused_for_it() {
+        let meta: Meta = toml::from_str(TOML).unwrap();
+        let mut r = row();
+        r.alias = None;
+        assert!(mismatches(&r, &meta).is_empty());
     }
 
     #[test]
