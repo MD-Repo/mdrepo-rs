@@ -6,10 +6,13 @@
 //! and the `mdrepo-metadata.toml` uploaded beside its original files, which
 //! `reprocess` reads back. This replaces those two and nothing else.
 //!
-//! Only fields that are text about the simulation may change. The row's
-//! alias, timestep, temperature and declared frame spacing must equal the new
-//! file's, or the command refuses: a file for another simulation, or one that
-//! changes what processing produced, needs `reprocess`.
+//! Only fields that are text about the simulation, and its alias, may change.
+//! The row's timestep, temperature and declared frame spacing must equal the
+//! new file's, or the command refuses: a file that changes what processing
+//! produced needs `reprocess`. The file must describe this simulation: by its
+//! alias, or, where the row's alias is missing or in an older form, by the
+//! structure and topology it names being among the simulation's uploaded
+//! files, after which the alias is updated too.
 //!
 //! iRODS is touched once, by one `gocmd put` verified on the server, and only
 //! when the md5 recorded for the uploaded file differs from the new one.
@@ -28,7 +31,7 @@ use std::{env, fs, path::Path, process::Command};
 
 /// The metadata fields this command may change: prose and labels the import
 /// copies into the simulation's row verbatim, which no processed file depends
-/// on.
+/// on, and the alias, once the uploaded files have identified the simulation.
 pub const UPDATABLE: &[&str] = &[
     "description",
     "short_description",
@@ -36,6 +39,7 @@ pub const UPDATABLE: &[&str] = &[
     "forcefield",
     "forcefield_comments",
     "protonation_method",
+    "alias",
 ];
 
 const META_FILENAME: &str = "mdrepo-metadata.toml";
@@ -148,6 +152,9 @@ pub fn update_metadata(args: &UpdateMetadataArgs) -> Result<()> {
                 forcefield: Some(new.forcefield.clone()),
                 forcefield_comments: Some(new.forcefield_comments.clone()),
                 protonation_method: Some(new.protonation_method.clone()),
+                // Changed only once the uploaded files have shown this is the
+                // simulation the file describes (above).
+                alias: Some(new.alias.clone()),
                 ..Default::default()
             },
         )?;
@@ -201,7 +208,7 @@ pub fn mismatches(row: &Simulation, meta: &Meta) -> Vec<String> {
 
 /// The [`UPDATABLE`] fields on which a metadata file and a row differ.
 pub fn text_changes(row: &Simulation, meta: &Meta) -> Vec<&'static str> {
-    let pairs: [(&'static str, Option<&str>, Option<&str>); 6] = [
+    let pairs: [(&'static str, Option<&str>, Option<&str>); 7] = [
         (
             "description",
             row.description.as_deref(),
@@ -232,6 +239,7 @@ pub fn text_changes(row: &Simulation, meta: &Meta) -> Vec<&'static str> {
             row.protonation_method.as_deref(),
             meta.protonation_method.as_deref(),
         ),
+        ("alias", row.alias.as_deref(), meta.alias.as_deref()),
     ];
     pairs
         .into_iter()
@@ -354,6 +362,8 @@ description = "sd integrator"
         assert!(mismatches(&r, &meta).is_empty());
         r.alias = Some("lam-00".into());
         assert!(mismatches(&r, &meta).is_empty());
+        // It is updated, once the uploaded files identify the simulation.
+        assert!(text_changes(&r, &meta).contains(&"alias"));
     }
 
     #[test]
