@@ -1193,11 +1193,11 @@ impl MmcifAtoms {
                     agree(&tables.min, &pdbs.min).map_err(|e| format!("minimal: {e}"))
                 }) {
                 Ok(()) => {
-                    // The chains are the pdbs', lettered by process::label_chains:
-                    // md_chain is read from full.pdb, and the file must agree
-                    // with it. The topology's own chains differ from what gmx
-                    // wrote in some (pdb2gmx's chain G where full.pdb is blank;
-                    // ions in chain B where the .tpr has none).
+                    // The chains are the pdbs': in an import,
+                    // process::label_chains_in set them from these tables
+                    // (a ligand outside the chains keeping the pdb's ID),
+                    // and md_chain agrees. For a simulation imported
+                    // before, they are what its md_chain was read from.
                     let mut tables = tables;
                     for (t, p) in
                         [(&mut tables.full, &pdbs.full), (&mut tables.min, &pdbs.min)]
@@ -1239,9 +1239,10 @@ impl MmcifAtoms {
 /// insertion code; the coordinates within [`TABLE_PDB_TOLERANCE`]. The
 /// first difference, if any.
 ///
-/// The residue numbers are checked because md_chain's are read from
-/// full.pdb: some GROMACS runs number full.pdb from the submitted
-/// structure (ASP 598) and the .tpr from 1.
+/// The residue numbers are checked so that the tables and full.pdb
+/// describe the same residues: before simulation-processing#86 a .tpr's
+/// table was numbered from 1 where full.pdb has the submitted structure's
+/// numbers (ASP 598).
 pub fn agree(table: &atoms::Structure, pdb: &atoms::Structure) -> Result<(), String> {
     if table.atoms.len() != pdb.atoms.len() {
         return Err(format!(
