@@ -11,6 +11,39 @@ Bump the version in `mdr-process/Cargo.toml` in the same PR as the change:
   database or iRODS, or in its command line;
 - **patch** (0.2.0 -> 0.2.1) for everything else.
 
+## 0.49.0 (unreleased)
+
+- **The mmCIF pair is written from the topology's atom tables and frame 1
+  of the trajectories, not from the PDBs** (#141 part 2), when
+  simulation-processing wrote `full.atoms.tsv` and `minimal.atoms.tsv`
+  (simulation-processing#75, #76) and they agree with the PDBs. Agreeing
+  means the same atoms in the same order, the same names and residue names
+  (or cut to the PDB's columns), the same residue numbers (or the same past
+  the PDB's wrap at 10,000), and coordinates within 0.006 A (half an XTC
+  step plus the PDB's rounding). Otherwise the PDBs are used, as before,
+  and the log says why. When a PDB cannot be read at all (a coordinate too
+  wide for its columns), the tables are used alone.
+  - New in `atoms`: `read_table`, `first_frame` (frame 1 of an .xtc, with
+    its cell), `from_table`. New in `mmcif_writer`: `MmcifAtoms`
+    (`for_dir`, `from_tables`, `from_pdbs`), `write_mmcif_pair`, `agree`.
+    New in `sequence`: `chain_letters` and `letter_chains`, the chain rule
+    on an atom list (`assign_chain_ids` now uses it).
+  - Chain IDs: while full.pdb can be read they are full.pdb's (already
+    lettered), because md_chain is read from it. Otherwise the table's,
+    lettered by the chain rule; a psf segment that ParmEd reads as the
+    chain is blank, as cpptraj writes it.
+  - What changes in the files: a single-atom ion's `pdbx_formal_charge` is
+    its charge (1, -1), where it was `?`; residue numbers past 9,999 no
+    longer wrap. Nothing else: on 330 real backfill sims (100 each psf,
+    prmtop and .tpr, and 30 large ones), with tables built from each sim's
+    own topology and one-frame trajectories from its published
+    coordinates, 324 used the tables and their minimal.mmcif was
+    identical; 6 GROMACS sims fell back to the PDBs, their .tpr numbering
+    residues from 1 where full.pdb has the submitted numbering (598...).
+  - `write-mmcif --tables DIR` does the same on a processed trajectory's
+    folder and prints which atoms it used.
+  - The backfill (`standardize`) has no tables and still uses the PDBs.
+
 ## 0.48.1 (unreleased)
 
 - **The mmCIF writer and the chain splitter read one atom list, not PDB

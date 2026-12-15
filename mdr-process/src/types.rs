@@ -333,6 +333,12 @@ pub struct WriteMmcifArgs {
     #[arg(long, default_value = "")]
     pub id: String,
 
+    /// A folder with full.atoms.tsv, minimal.atoms.tsv, full.xtc and
+    /// minimal.xtc: take the atoms from them when they agree with the pdbs,
+    /// as processing does (mdrepo-rs#141)
+    #[arg(long, value_name = "DIR")]
+    pub tables: Option<PathBuf>,
+
     /// Where full.mmcif and minimal.mmcif go
     #[arg(short, long, value_name = "DIR")]
     pub out_dir: PathBuf,

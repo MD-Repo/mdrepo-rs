@@ -32,6 +32,7 @@
 //! residue name and coordinates must be the pdb's, or it is removed.
 
 use anyhow::{Result, anyhow, bail};
+use log::{info, warn};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -1024,21 +1025,29 @@ pub fn write_mmcifs(
     min_mmcif: &Path,
     input: &MmcifInput,
 ) -> Result<(MmcifCounts, MmcifCounts)> {
-    let full_text = fs::read_to_string(full_pdb)?;
-    let min_text = fs::read_to_string(min_pdb)?;
-    let full_atoms = psf_writer::read_pdb(&full_text)
-        .map_err(|e| anyhow!("{}: {e}", full_pdb.display()))?;
+    let atoms = MmcifAtoms::from_pdbs(full_pdb, min_pdb)?;
+    write_mmcif_pair(&atoms, bonds_tsv, full_mmcif, min_mmcif, input)
+}
+
+/// Write `full_mmcif` and `min_mmcif` from `atoms`; `bonds_tsv` as for
+/// [`write_mmcifs`]. Both files are written or neither.
+pub fn write_mmcif_pair(
+    atoms: &MmcifAtoms,
+    bonds_tsv: Option<&Path>,
+    full_mmcif: &Path,
+    min_mmcif: &Path,
+    input: &MmcifInput,
+) -> Result<(MmcifCounts, MmcifCounts)> {
     let bonds = match bonds_tsv {
-        Some(p) => psf_writer::read_bonds(&fs::read_to_string(p)?, full_atoms.len())?,
+        Some(p) => {
+            psf_writer::read_bonds(&fs::read_to_string(p)?, atoms.full.atoms.len())?
+        }
         None => vec![],
     };
     let min_bonds = if bonds.is_empty() {
         vec![]
     } else {
-        let min_atoms = psf_writer::read_pdb(&min_text)
-            .map_err(|e| anyhow!("{}: {e}", min_pdb.display()))?;
-        let in_full = psf_writer::find_in_full(&min_atoms, &full_atoms)
-            .map_err(|e| anyhow!("{}: {e}", min_pdb.display()))?;
+        let in_full = atoms.min_in_full()?;
         let to_min: HashMap<usize, usize> =
             in_full.iter().enumerate().map(|(m, &f)| (f, m)).collect();
         bonds
@@ -1046,12 +1055,8 @@ pub fn write_mmcifs(
             .filter_map(|&(i, j)| Some((*to_min.get(&i)?, *to_min.get(&j)?)))
             .collect()
     };
-    let full_structure = atoms::read_pdb(&full_text)
-        .map_err(|e| anyhow!("{}: {e}", full_pdb.display()))?;
-    let min_structure = atoms::read_pdb(&min_text)
-        .map_err(|e| anyhow!("{}: {e}", min_pdb.display()))?;
-    let full = write_checked(full_mmcif, &full_structure, input, &bonds)?;
-    let min = match write_checked(min_mmcif, &min_structure, input, &min_bonds) {
+    let full = write_checked(full_mmcif, &atoms.full, input, &bonds)?;
+    let min = match write_checked(min_mmcif, &atoms.min, input, &min_bonds) {
         Ok(c) => c,
         Err(e) => {
             let _ = fs::remove_file(full_mmcif);
@@ -1059,6 +1064,230 @@ pub fn write_mmcifs(
         }
     };
     Ok((full, min))
+}
+
+// --------------------------------------------------
+/// Coordinates from a .xtc and from a pdb written from the same frame
+/// agree to within half an XTC step (0.005 A at the usual precision of
+/// 1000) plus the pdb's own rounding (0.0005 A)
+pub const TABLE_PDB_TOLERANCE: f64 = 0.006;
+
+/// Where an mmCIF pair's atoms came from
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AtomSource {
+    /// full.pdb and minimal.pdb
+    Pdb,
+    /// full/minimal.atoms.tsv with frame 1 of full/minimal.xtc
+    /// (mdrepo-rs#141 part 2)
+    Table,
+}
+
+/// The atoms an mmCIF pair is written from
+#[derive(Debug)]
+pub struct MmcifAtoms {
+    pub full: atoms::Structure,
+    pub min: atoms::Structure,
+    pub source: AtomSource,
+    /// Each minimal atom's 0-based index in `full`, when the source says
+    /// it (the table's full_index); else found when needed
+    in_full: Option<Vec<usize>>,
+}
+
+impl MmcifAtoms {
+    /// From full.pdb and minimal.pdb
+    pub fn from_pdbs(full_pdb: &Path, min_pdb: &Path) -> Result<MmcifAtoms> {
+        let read = |p: &Path| -> Result<atoms::Structure> {
+            atoms::read_pdb(&fs::read_to_string(p)?)
+                .map_err(|e| anyhow!("{}: {e}", p.display()))
+        };
+        Ok(MmcifAtoms {
+            full: read(full_pdb)?,
+            min: read(min_pdb)?,
+            source: AtomSource::Pdb,
+            in_full: None,
+        })
+    }
+
+    /// From full.atoms.tsv and minimal.atoms.tsv in `dir`, with frame 1 of
+    /// full.xtc and minimal.xtc there. The chains are lettered by the chain
+    /// rule, as `process::label_chains` letters the pdbs: both or neither,
+    /// so the two files' chains agree.
+    pub fn from_tables(dir: &Path) -> Result<MmcifAtoms> {
+        let read = |prefix: &str| -> Result<(atoms::Structure, atoms::Table)> {
+            let tsv = dir.join(format!("{prefix}.atoms.tsv"));
+            let table = atoms::read_table(&fs::read_to_string(&tsv)?)
+                .map_err(|e| anyhow!("{}: {e}", tsv.display()))?;
+            let frame = atoms::first_frame(&dir.join(format!("{prefix}.xtc")))?;
+            let structure = atoms::from_table(&table, &frame)
+                .map_err(|e| anyhow!("{prefix}: {e}"))?;
+            Ok((structure, table))
+        };
+        let (mut full, _) = read("full")?;
+        let (mut min, min_table) = read("minimal")?;
+        let in_full: Vec<usize> =
+            min_table.rows.iter().map(|r| r.full_index - 1).collect();
+        if let Some(&bad) = in_full.iter().find(|&&f| f >= full.atoms.len()) {
+            bail!(
+                "minimal.atoms.tsv names full atom {} of {}",
+                bad + 1,
+                full.atoms.len()
+            );
+        }
+        let (mut f2, mut m2) = (full.clone(), min.clone());
+        sequence::letter_chains(&mut f2);
+        sequence::letter_chains(&mut m2);
+        let key = |s: &atoms::Structure| -> Vec<(String, Vec<String>)> {
+            sequence::chains_of(s)
+                .into_iter()
+                .map(|c| (c.label, c.residues))
+                .collect()
+        };
+        if key(&f2) == key(&m2) {
+            (full, min) = (f2, m2);
+        } else {
+            warn!(
+                "mmCIF: the tables' chains differ between full and minimal; chain IDs left as read"
+            );
+        }
+        Ok(MmcifAtoms {
+            full,
+            min,
+            source: AtomSource::Table,
+            in_full: Some(in_full),
+        })
+    }
+
+    /// The atoms for the mmCIF pair of a processed trajectory in `dir`:
+    /// from the tables (`from_tables`) when they are there, can be read,
+    /// and agree with the pdbs ([`agree`]); else from the pdbs. When the
+    /// pdbs cannot be read (a coordinate too wide for its columns), the
+    /// tables alone. Returns the atoms and, when the tables were there but
+    /// not used, why.
+    pub fn for_dir(
+        dir: &Path,
+        full_pdb: &Path,
+        min_pdb: &Path,
+    ) -> Result<(MmcifAtoms, Option<String>)> {
+        let has_tables = ["full.atoms.tsv", "minimal.atoms.tsv"]
+            .iter()
+            .all(|f| dir.join(f).is_file());
+        let pdbs = MmcifAtoms::from_pdbs(full_pdb, min_pdb);
+        if !has_tables {
+            return Ok((pdbs?, None));
+        }
+        let tables = match MmcifAtoms::from_tables(dir) {
+            Ok(t) => t,
+            Err(e) => {
+                let why = format!("the atom tables could not be read: {e}");
+                return Ok((pdbs.map_err(|p| anyhow!("{p}; {why}"))?, Some(why)));
+            }
+        };
+        match pdbs {
+            Err(e) => {
+                info!("mmCIF from the atom tables; the pdbs could not be read: {e}");
+                Ok((tables, None))
+            }
+            Ok(pdbs) => match agree(&tables.full, &pdbs.full)
+                .map_err(|e| format!("full: {e}"))
+                .and_then(|()| {
+                    agree(&tables.min, &pdbs.min).map_err(|e| format!("minimal: {e}"))
+                }) {
+                Ok(()) => {
+                    // The chains are the pdbs', lettered by process::label_chains:
+                    // md_chain is read from full.pdb, and the file must agree
+                    // with it. The topology's own chains differ from what gmx
+                    // wrote in some (pdb2gmx's chain G where full.pdb is blank;
+                    // ions in chain B where the .tpr has none).
+                    let mut tables = tables;
+                    for (t, p) in
+                        [(&mut tables.full, &pdbs.full), (&mut tables.min, &pdbs.min)]
+                    {
+                        for (a, b) in t.atoms.iter_mut().zip(&p.atoms) {
+                            a.chain.clone_from(&b.chain);
+                        }
+                    }
+                    Ok((tables, None))
+                }
+                Err(e) => Ok((
+                    pdbs,
+                    Some(format!("the atom tables disagree with the pdbs: {e}")),
+                )),
+            },
+        }
+    }
+
+    /// Each minimal atom's 0-based index in `full`
+    pub fn min_in_full(&self) -> Result<Vec<usize>> {
+        if let Some(v) = &self.in_full {
+            return Ok(v.clone());
+        }
+        let names = |s: &atoms::Structure| -> Vec<(String, String)> {
+            s.atoms
+                .iter()
+                .map(|a| (a.name.clone(), a.resname.clone()))
+                .collect()
+        };
+        psf_writer::find_names_in_full(&names(&self.min), &names(&self.full))
+            .map_err(|e| anyhow!("minimal: {e}"))
+    }
+}
+
+/// Does a structure from a table describe the same atoms as the pdb
+/// written from the same frame? The same count and order; each name and
+/// residue name the same, or cut to what the pdb's columns hold; the same
+/// residue number, or the same past the pdb's wrap at 10,000, and
+/// insertion code; the coordinates within [`TABLE_PDB_TOLERANCE`]. The
+/// first difference, if any.
+///
+/// The residue numbers are checked because md_chain's are read from
+/// full.pdb: some GROMACS runs number full.pdb from the submitted
+/// structure (ASP 598) and the .tpr from 1.
+pub fn agree(table: &atoms::Structure, pdb: &atoms::Structure) -> Result<(), String> {
+    if table.atoms.len() != pdb.atoms.len() {
+        return Err(format!(
+            "{} atoms in the table, {} in the pdb",
+            table.atoms.len(),
+            pdb.atoms.len()
+        ));
+    }
+    // A pdb holds 4 characters of an atom name and 4 or 5 of a residue name
+    let cut = |long: &str, short: &str| {
+        long == short
+            || (!short.is_empty() && long.starts_with(short) && short.len() >= 4)
+    };
+    for (i, (t, p)) in table.atoms.iter().zip(&pdb.atoms).enumerate() {
+        if !cut(&t.name, &p.name) || !cut(&t.resname, &p.resname) {
+            return Err(format!(
+                "atom {}: {} {} in the table, {} {} in the pdb",
+                i + 1,
+                t.resname,
+                t.name,
+                p.resname,
+                p.name
+            ));
+        }
+        if t.resnum.rem_euclid(10_000) != p.resnum.rem_euclid(10_000)
+            || t.icode != p.icode
+        {
+            return Err(format!(
+                "atom {}: residue {}{} in the table, {}{} in the pdb",
+                i + 1,
+                t.resnum,
+                t.icode,
+                p.resnum,
+                p.icode
+            ));
+        }
+        if (0..3).any(|k| (t.xyz[k] - p.xyz[k]).abs() > TABLE_PDB_TOLERANCE) {
+            return Err(format!(
+                "atom {}: at {:?} in the trajectory, {:?} in the pdb",
+                i + 1,
+                t.xyz,
+                p.xyz
+            ));
+        }
+    }
+    Ok(())
 }
 
 // --------------------------------------------------
@@ -1416,5 +1645,338 @@ mod tests {
         let path = dir.path().join("full.mmcif");
         let c = write_checked(&path, &structure, &MmcifInput::default(), &[]).unwrap();
         assert_eq!(c, counts);
+    }
+
+    // ---- the atom source (mdrepo-rs#141 part 2)
+
+    use crate::atoms::testing::{table_text, write_xtc};
+
+    /// dimer() without its waters: what minimal.pdb holds
+    fn dimer_min() -> String {
+        dimer()
+            .lines()
+            .filter(|l| !l.contains("HOH"))
+            .map(|l| format!("{l}\n"))
+            .collect()
+    }
+
+    /// A processed trajectory's folder: full.pdb and minimal.pdb, and with
+    /// `tables` the atom tables and one-frame .xtc files made from the same
+    /// atoms (the pdbs' chain IDs left out, as the topology has none)
+    fn processed(full: &str, min: &str, tables: bool) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("full.pdb"), full).unwrap();
+        fs::write(dir.path().join("minimal.pdb"), min).unwrap();
+        if tables {
+            let f = atoms::read_pdb(&dimer()).unwrap();
+            let m = atoms::read_pdb(&dimer_min()).unwrap();
+            let names = |s: &atoms::Structure| -> Vec<(String, String)> {
+                s.atoms
+                    .iter()
+                    .map(|a| (a.name.clone(), a.resname.clone()))
+                    .collect()
+            };
+            let in_full =
+                psf_writer::find_names_in_full(&names(&m), &names(&f)).unwrap();
+            for (prefix, s, idx) in [
+                ("full", &f, (0..f.atoms.len()).collect::<Vec<_>>()),
+                ("minimal", &m, in_full),
+            ] {
+                let rows: Vec<_> = s
+                    .atoms
+                    .iter()
+                    .zip(&idx)
+                    .map(|(a, &i)| {
+                        (
+                            a.name.as_str(),
+                            a.resname.as_str(),
+                            a.resnum,
+                            "",
+                            a.element.as_str(),
+                            0,
+                            i + 1,
+                        )
+                    })
+                    .collect();
+                fs::write(
+                    dir.path().join(format!("{prefix}.atoms.tsv")),
+                    table_text(&rows),
+                )
+                .unwrap();
+                let xyz: Vec<[f64; 3]> = s.atoms.iter().map(|a| a.xyz).collect();
+                write_xtc(
+                    &dir.path().join(format!("{prefix}.xtc")),
+                    &xyz,
+                    [[5.0, 0.0, 0.0], [0.0, 5.0, 0.0], [0.0, 0.0, 5.0]],
+                );
+            }
+        }
+        dir
+    }
+
+    fn for_dir(dir: &Path) -> Result<(MmcifAtoms, Option<String>)> {
+        MmcifAtoms::for_dir(dir, &dir.join("full.pdb"), &dir.join("minimal.pdb"))
+    }
+
+    /// The pdb text with its chains lettered, as process::label_chains
+    /// leaves full.pdb before the mmCIF is written
+    fn lettered(pdb: &str) -> String {
+        match sequence::assign_chain_ids(pdb).unwrap() {
+            sequence::Labeled::Done { text, .. } => text,
+            _ => pdb.to_string(),
+        }
+    }
+
+    #[test]
+    fn without_tables_the_pdbs() {
+        let dir = processed(&dimer(), &dimer_min(), false);
+        let (atoms, why) = for_dir(dir.path()).unwrap();
+        assert_eq!((atoms.source, why), (AtomSource::Pdb, None));
+        assert_eq!((atoms.full.atoms.len(), atoms.min.atoms.len()), (24, 22));
+    }
+
+    #[test]
+    fn tables_that_agree_with_the_pdbs_are_used_and_write_the_same_mmcif() {
+        let (full, min) = (lettered(&dimer()), lettered(&dimer_min()));
+        let dir = processed(&full, &min, true);
+        let (atoms, why) = for_dir(dir.path()).unwrap();
+        assert_eq!((atoms.source, why), (AtomSource::Table, None));
+        // the table's chains were blank: lettered by the chain rule
+        assert_eq!(atoms.full.atoms[0].chain, "A");
+        assert_eq!(atoms.full.atoms[10].chain, "B");
+        assert_eq!(atoms.min_in_full().unwrap(), (0..22).collect::<Vec<_>>());
+
+        // the disulfide between the two Cys SG atoms (7 and 17, 1-based)
+        let bonds = dir.path().join("bonds.tsv");
+        fs::write(&bonds, "7\t17\n1\t2\n").unwrap();
+        let input = MmcifInput {
+            entry_id: "MDR00000001".into(),
+            ..Default::default()
+        };
+        let out = |name: &str| dir.path().join(name);
+        let from_table = write_mmcif_pair(
+            &atoms,
+            Some(&bonds),
+            &out("t.full"),
+            &out("t.min"),
+            &input,
+        )
+        .unwrap();
+        let from_pdb = write_mmcifs(
+            &out("full.pdb"),
+            &out("minimal.pdb"),
+            Some(&bonds),
+            &out("p.full"),
+            &out("p.min"),
+            &input,
+        )
+        .unwrap();
+        assert_eq!(from_table, from_pdb);
+        assert_eq!(from_table.0.num_links, 1);
+        for (t, p) in [("t.full", "p.full"), ("t.min", "p.min")] {
+            assert_eq!(
+                fs::read_to_string(out(t)).unwrap(),
+                fs::read_to_string(out(p)).unwrap(),
+                "{t}"
+            );
+        }
+    }
+
+    #[test]
+    fn tables_that_disagree_are_not_used() {
+        let dir = processed(&dimer(), &dimer_min(), true);
+        let tsv = dir.path().join("full.atoms.tsv");
+        let text = fs::read_to_string(&tsv)
+            .unwrap()
+            .replacen("\tSG\t", "\tSX\t", 1);
+        fs::write(&tsv, text).unwrap();
+        let (atoms, why) = for_dir(dir.path()).unwrap();
+        assert_eq!(atoms.source, AtomSource::Pdb);
+        let why = why.unwrap();
+        assert!(
+            why.contains("disagree") && why.contains("full: atom 7: CYS SX"),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn tables_with_too_few_atoms_are_not_used() {
+        let dir = processed(&dimer(), &dimer_min(), true);
+        let short: String = dimer()
+            .lines()
+            .filter(|l| !l.contains(" O1 "))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        fs::write(dir.path().join("full.pdb"), short).unwrap();
+        let (atoms, why) = for_dir(dir.path()).unwrap();
+        assert_eq!(atoms.source, AtomSource::Pdb);
+        assert!(
+            why.unwrap()
+                .contains("24 atoms in the table, 23 in the pdb")
+        );
+    }
+
+    #[test]
+    fn unreadable_tables_fall_back_to_the_pdbs() {
+        let dir = processed(&dimer(), &dimer_min(), true);
+        fs::write(dir.path().join("minimal.atoms.tsv"), "junk\n").unwrap();
+        let (atoms, why) = for_dir(dir.path()).unwrap();
+        assert_eq!(atoms.source, AtomSource::Pdb);
+        assert!(why.unwrap().contains("could not be read"));
+
+        let dir = processed(&dimer(), &dimer_min(), true);
+        fs::remove_file(dir.path().join("minimal.xtc")).unwrap();
+        let (atoms, why) = for_dir(dir.path()).unwrap();
+        assert_eq!(atoms.source, AtomSource::Pdb);
+        assert!(why.unwrap().contains("minimal.xtc"));
+    }
+
+    #[test]
+    fn one_table_only_is_no_tables() {
+        let dir = processed(&dimer(), &dimer_min(), true);
+        fs::remove_file(dir.path().join("minimal.atoms.tsv")).unwrap();
+        let (atoms, why) = for_dir(dir.path()).unwrap();
+        assert_eq!((atoms.source, why), (AtomSource::Pdb, None));
+    }
+
+    #[test]
+    fn an_overflowed_pdb_leaves_the_tables() {
+        // #141's reason: full.pdb cannot hold a coordinate; the tables can
+        let dir = processed(&dimer_with_z(&[2], "********"), &dimer_min(), true);
+        let (atoms, why) = for_dir(dir.path()).unwrap();
+        assert_eq!((atoms.source, why), (AtomSource::Table, None));
+        assert_eq!(atoms.full.atoms.len(), 24);
+    }
+
+    #[test]
+    fn no_pdbs_and_no_tables_is_an_error() {
+        let dir = processed(&dimer_with_z(&[2], "********"), &dimer_min(), true);
+        fs::write(dir.path().join("full.atoms.tsv"), "junk\n").unwrap();
+        let e = for_dir(dir.path()).unwrap_err().to_string();
+        assert!(
+            e.contains("columns 47-54") && e.contains("could not be read"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_minimal_atom_outside_full_is_refused() {
+        let dir = processed(&dimer(), &dimer_min(), true);
+        let tsv = dir.path().join("minimal.atoms.tsv");
+        let text = fs::read_to_string(&tsv).unwrap();
+        let last = text.lines().last().unwrap().to_string();
+        let mut f: Vec<&str> = last.split('\t').collect();
+        f[1] = "99";
+        fs::write(&tsv, text.replace(&last, &f.join("\t"))).unwrap();
+        let e = MmcifAtoms::from_tables(dir.path()).unwrap_err().to_string();
+        assert_eq!(e, "minimal.atoms.tsv names full atom 99 of 24");
+    }
+
+    fn one_atom(name: &str, resname: &str, x: f64) -> atoms::Structure {
+        atoms::Structure {
+            atoms: vec![atoms::Atom {
+                hetatm: false,
+                name: name.into(),
+                resname: resname.into(),
+                chain: String::new(),
+                resseq: "1".into(),
+                resnum: 1,
+                icode: String::new(),
+                xyz: [x, 0.0, 0.0],
+                occupancy: 1.0,
+                bfactor: 0.0,
+                element: String::new(),
+                charge: None,
+            }],
+            cell: None,
+        }
+    }
+
+    #[test]
+    fn names_cut_to_the_pdb_s_columns_agree() {
+        let ok = |t: (&str, &str), p: (&str, &str)| {
+            agree(&one_atom(t.0, t.1, 0.0), &one_atom(p.0, p.1, 0.0)).is_ok()
+        };
+        assert!(ok(("CA", "ALA"), ("CA", "ALA")));
+        assert!(ok(("C1234", "LIG"), ("C123", "LIG")));
+        assert!(ok(("C1", "A1CIUX"), ("C1", "A1CIU")));
+        assert!(!ok(("CA", "ALA"), ("CB", "ALA")));
+        assert!(
+            !ok(("C12", "LIG"), ("C1", "LIG")),
+            "a short name is not a cut one"
+        );
+        assert!(
+            !ok(("C1", "LIG"), ("C1", "")),
+            "an empty name is not a cut one"
+        );
+    }
+
+    #[test]
+    fn residue_numbers_agree_past_the_pdb_s_wrap() {
+        let with = |t: i32, p: i32, ti: &str, pi: &str| {
+            let (mut a, mut b) =
+                (one_atom("CA", "ALA", 0.0), one_atom("CA", "ALA", 0.0));
+            a.atoms[0].resnum = t;
+            a.atoms[0].icode = ti.into();
+            b.atoms[0].resnum = p;
+            b.atoms[0].icode = pi.into();
+            agree(&a, &b)
+        };
+        assert!(with(5, 5, "", "").is_ok());
+        assert!(with(10_000, 0, "", "").is_ok());
+        assert!(with(12_345, 2_345, "", "").is_ok());
+        assert!(with(5, 5, "A", "A").is_ok());
+        let e = with(1, 598, "", "").unwrap_err();
+        assert_eq!(e, "atom 1: residue 1 in the table, 598 in the pdb");
+        assert!(with(5, 5, "A", "").is_err());
+    }
+
+    #[test]
+    fn the_pdbs_chains_are_kept_when_the_tables_agree() {
+        // pdb2gmx's chain G in the table; full.pdb blank, lettered A
+        let (full, min) = (lettered(&dimer()), lettered(&dimer_min()));
+        let dir = processed(&full, &min, true);
+        for prefix in ["full", "minimal"] {
+            let tsv = dir.path().join(format!("{prefix}.atoms.tsv"));
+            let text: String = fs::read_to_string(&tsv)
+                .unwrap()
+                .lines()
+                .map(|l| {
+                    let mut f: Vec<&str> = l.split('\t').collect();
+                    if f.len() == 14 && f[0] != "index" {
+                        f[7] = "G";
+                    }
+                    f.join("\t") + "\n"
+                })
+                .collect();
+            fs::write(&tsv, text).unwrap();
+        }
+        let (atoms, _) = for_dir(dir.path()).unwrap();
+        assert_eq!(atoms.source, AtomSource::Table);
+        assert_eq!(atoms.full.atoms[0].chain, "A");
+        assert_eq!(atoms.full.atoms[10].chain, "B");
+        assert_eq!(atoms.min.atoms[10].chain, "B");
+
+        // without a readable pdb, the table's own chains and the rule:
+        // two chains both G are lettered A and B
+        fs::write(dir.path().join("full.pdb"), dimer_with_z(&[2], "********")).unwrap();
+        let (atoms, _) = for_dir(dir.path()).unwrap();
+        assert_eq!(atoms.source, AtomSource::Table);
+        assert_eq!(
+            (
+                atoms.full.atoms[0].chain.as_str(),
+                atoms.full.atoms[10].chain.as_str()
+            ),
+            ("A", "B")
+        );
+    }
+
+    #[test]
+    fn coordinates_agree_within_half_an_xtc_step() {
+        let at = |x| agree(&one_atom("CA", "ALA", x), &one_atom("CA", "ALA", 0.0));
+        assert!(at(0.0055).is_ok());
+        assert!(at(-0.006).is_ok());
+        let e = at(0.0065).unwrap_err();
+        assert!(e.starts_with("atom 1: at [0.0065"), "{e}");
     }
 }

@@ -179,14 +179,22 @@ fn run(args: Cli) -> Result<()> {
                 entry_id: args.id.clone(),
                 ..Default::default()
             };
-            let (full, min) = mdr_process::mmcif_writer::write_mmcifs(
-                &args.full,
-                &args.minimal,
+            use mdr_process::mmcif_writer::{self, MmcifAtoms};
+            let (atoms, why) = match &args.tables {
+                Some(dir) => MmcifAtoms::for_dir(dir, &args.full, &args.minimal)?,
+                None => (MmcifAtoms::from_pdbs(&args.full, &args.minimal)?, None),
+            };
+            let (full, min) = mmcif_writer::write_mmcif_pair(
+                &atoms,
                 args.bonds.as_deref(),
                 &args.out_dir.join("full.mmcif"),
                 &args.out_dir.join("minimal.mmcif"),
                 &input,
             )?;
+            println!("source {:?}", atoms.source);
+            if let Some(why) = why {
+                println!("tables not used: {why}");
+            }
             println!("full {full:?}\nminimal {min:?}");
             Ok(())
         }

@@ -316,17 +316,29 @@ pub fn read_bonds(text: &str, num_atoms: usize) -> Result<Vec<(usize, usize)>> {
 /// For each `min` atom, its index in `full`, found in order by atom and
 /// residue name
 pub fn find_in_full(min: &[PdbAtom], full: &[PdbAtom]) -> Result<Vec<usize>, String> {
+    let names = |atoms: &[PdbAtom]| -> Vec<(String, String)> {
+        atoms
+            .iter()
+            .map(|a| (a.name.clone(), a.resname.clone()))
+            .collect()
+    };
+    find_names_in_full(&names(min), &names(full))
+}
+
+/// [`find_in_full`] on (atom name, residue name) pairs
+pub fn find_names_in_full(
+    min: &[(String, String)],
+    full: &[(String, String)],
+) -> Result<Vec<usize>, String> {
     let mut next = 0;
     let mut found = Vec::with_capacity(min.len());
     for (k, m) in min.iter().enumerate() {
-        let Some(i) = (next..full.len())
-            .find(|&i| full[i].name == m.name && full[i].resname == m.resname)
-        else {
+        let Some(i) = (next..full.len()).find(|&i| full[i] == *m) else {
             return Err(format!(
                 "atom {} ({} {}) is not in full.pdb after atom {next}",
                 k + 1,
-                m.name,
-                m.resname
+                m.0,
+                m.1
             ));
         };
         found.push(i);
