@@ -73,10 +73,12 @@ pub fn update_metadata(args: &UpdateMetadataArgs) -> Result<()> {
     let row = mdr_db::ops::get_simulation(&mut conn, sim_id)
         .map_err(|e| anyhow!("{mdrepo_id}: {e}"))?;
     let mut refused = mismatches(&row, &new);
-    // Rows imported before the alias was recorded have none. The structure
-    // and topology the file names must then be among the simulation's
-    // uploaded files: an agent import names them after the system.
-    if row.alias.is_none() {
+    // A row whose alias is not the file's -- none, from before the alias was
+    // recorded, or an older agent's form of it ("lam-20" for
+    // "local-qipd-.../TI_lam-20") -- is identified by its uploaded files
+    // instead: the structure and topology the file names must be among them,
+    // and an agent import names them after the system.
+    if row.alias != new.alias {
         for name in [&new.structure_file_name, &new.topology_file_name] {
             if mdr_db::ops::find_uploaded_file_id(&mut conn, sim_id, name)?.is_none() {
                 refused.push(format!("no uploaded file is named {name:?}"));
@@ -168,17 +170,11 @@ pub fn update_metadata(args: &UpdateMetadataArgs) -> Result<()> {
 }
 
 // --------------------------------------------------
-/// Where a metadata file disagrees with a row on what identifies the
-/// simulation or decided its processing. A row with no alias is checked by
-/// its uploaded file names instead, in [`update_metadata`].
+/// Where a metadata file disagrees with a row on what decided its
+/// processing. Which simulation the file describes is checked in
+/// [`update_metadata`]: by the alias, or failing that by the uploaded files.
 pub fn mismatches(row: &Simulation, meta: &Meta) -> Vec<String> {
     let mut out = vec![];
-    if row.alias.is_some() && row.alias != meta.alias {
-        out.push(format!(
-            "alias is {:?} here, {:?} in the file",
-            row.alias, meta.alias
-        ));
-    }
     if let Some(fs) = row.integration_timestep_fs
         && (fs - meta.integration_timestep_fs).abs() > 1e-9
     {
@@ -340,22 +336,23 @@ description = "sd integrator"
     fn another_simulation_or_a_processing_change_is_refused() {
         let meta: Meta = toml::from_str(TOML).unwrap();
         let mut r = row();
-        r.alias = Some("local-qipd-2o7k01/TI_lam-01".into());
         r.integration_timestep_fs = Some(2.0);
         r.temperature = Some(310);
         assert_eq!(
             mismatches(&r, &meta).len(),
-            3,
+            2,
             "{:?}",
             mismatches(&r, &meta)
         );
     }
 
     #[test]
-    fn a_row_without_an_alias_is_not_refused_for_it() {
+    fn the_alias_is_not_one_of_the_processing_fields() {
         let meta: Meta = toml::from_str(TOML).unwrap();
         let mut r = row();
         r.alias = None;
+        assert!(mismatches(&r, &meta).is_empty());
+        r.alias = Some("lam-00".into());
         assert!(mismatches(&r, &meta).is_empty());
     }
 
