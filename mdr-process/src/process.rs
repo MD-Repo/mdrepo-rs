@@ -660,14 +660,24 @@ fn add_import_mmcifs(
     let dir = Path::new(&example.directory_name);
     let bonds = dir.join("bonds.tsv");
     let (full, min) = (dir.join("full.mmcif"), dir.join("minimal.mmcif"));
-    let full_counts = match mmcif_writer::write_mmcifs(
-        &example.full_pdb,
-        &example.min_pdb,
-        bonds.is_file().then_some(bonds.as_path()),
-        &full,
-        &min,
-        &input,
-    ) {
+    // mdrepo-rs#141: the atoms from the topology's tables and the
+    // trajectories when they are there and agree with the pdbs
+    let written =
+        mmcif_writer::MmcifAtoms::for_dir(dir, &example.full_pdb, &example.min_pdb)
+            .and_then(|(atoms, why)| {
+                match &why {
+                    Some(why) => warn!("mmCIF from the pdbs: {why}"),
+                    None => debug!("mmCIF from {:?}", atoms.source),
+                }
+                mmcif_writer::write_mmcif_pair(
+                    &atoms,
+                    bonds.is_file().then_some(bonds.as_path()),
+                    &full,
+                    &min,
+                    &input,
+                )
+            });
+    let full_counts = match written {
         Ok((full_counts, _)) => full_counts,
         Err(e) => {
             warn!("No mmCIF: {e}");

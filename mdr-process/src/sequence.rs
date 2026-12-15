@@ -430,11 +430,6 @@ struct PdbAtom {
     element: String,
 }
 
-/// The ATOM and HETATM records of the first MODEL, in file order
-fn read_atoms(text: &str) -> Result<Vec<PdbAtom>> {
-    Ok(atoms_of(&atoms::read_pdb(text)?))
-}
-
 /// The splitter's view of each atom: names upper-cased, and an element for
 /// one written blank
 fn atoms_of(structure: &atoms::Structure) -> Vec<PdbAtom> {
@@ -1026,6 +1021,84 @@ pub fn residue_layout_of(
 }
 
 // --------------------------------------------------
+/// What the chain rule (`assign_chain_ids`) makes of a structure
+#[derive(Debug, PartialEq)]
+pub enum Lettering {
+    /// Every chain already has its own letter
+    Kept,
+    /// No polymer chain
+    NoChains,
+    /// More chains than `CHAIN_LETTERS`
+    TooManyChains(usize),
+    /// Each atom's chain ID (' ' for blank), and the number of chains
+    Done { ids: Vec<char>, chains: usize },
+}
+
+/// The chain rule of [`assign_chain_ids`], on a structure's atoms: whether
+/// they are lettered, and if so each atom's new ID
+pub fn chain_letters(atoms: &atoms::Structure) -> Lettering {
+    let structure = Structure::of(atoms);
+    let num_chains = structure.chains.len();
+    if num_chains == 0 {
+        return Lettering::NoChains;
+    }
+
+    // Is every chain's ID already its own letter?
+    let ids: Vec<&str> = structure.chains.iter().map(|c| c.label.as_str()).collect();
+    let own_letter =
+        |id: &str| id.len() == 1 && id.chars().all(|c| c.is_ascii_alphabetic());
+    let distinct: std::collections::HashSet<&str> = ids.iter().copied().collect();
+    if ids.iter().all(|id| own_letter(id)) && distinct.len() == ids.len() {
+        return Lettering::Kept;
+    }
+
+    let letters: Vec<char> = CHAIN_LETTERS.chars().collect();
+    if num_chains > letters.len() {
+        return Lettering::TooManyChains(num_chains);
+    }
+    let used = &letters[..num_chains];
+
+    // Each atom's ID: its chain's letter, or its own unless that is now a
+    // chain's
+    let mut atom_id: Vec<char> = atoms
+        .atoms
+        .iter()
+        .map(|a| match a.chain.chars().next() {
+            Some(c) if !used.contains(&c) => c,
+            _ => ' ',
+        })
+        .collect();
+    for (res, chain) in structure.residues.iter().zip(&structure.chain_of) {
+        if let Some(c) = chain {
+            for slot in &mut atom_id[res.first_atom..res.first_atom + res.num_atoms] {
+                *slot = letters[*c];
+            }
+        }
+    }
+
+    Lettering::Done {
+        ids: atom_id,
+        chains: num_chains,
+    }
+}
+
+/// Give a structure's atoms their chain IDs by the chain rule
+/// ([`chain_letters`]); returns what the rule did. Only the IDs change.
+pub fn letter_chains(structure: &mut atoms::Structure) -> Lettering {
+    let lettering = chain_letters(structure);
+    if let Lettering::Done { ids, .. } = &lettering {
+        for (atom, id) in structure.atoms.iter_mut().zip(ids) {
+            atom.chain = if *id == ' ' {
+                String::new()
+            } else {
+                id.to_string()
+            };
+        }
+    }
+    lettering
+}
+
+// --------------------------------------------------
 /// The chain IDs given when a file is relettered, in order
 pub const CHAIN_LETTERS: &str =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -1073,44 +1146,14 @@ pub fn assign_chain_ids(text: &str) -> Result<Labeled> {
     {
         return Ok(Labeled::SeveralModels);
     }
-    let atoms = read_atoms(text)?;
-    let structure = Structure::read(text)?;
-    let num_chains = structure.chains.len();
-    if num_chains == 0 {
-        return Ok(Labeled::NoChains);
-    }
-
-    // Is every chain's ID already its own letter?
-    let ids: Vec<&str> = structure.chains.iter().map(|c| c.label.as_str()).collect();
-    let own_letter =
-        |id: &str| id.len() == 1 && id.chars().all(|c| c.is_ascii_alphabetic());
-    let distinct: std::collections::HashSet<&str> = ids.iter().copied().collect();
-    if ids.iter().all(|id| own_letter(id)) && distinct.len() == ids.len() {
-        return Ok(Labeled::Kept);
-    }
-
-    let letters: Vec<char> = CHAIN_LETTERS.chars().collect();
-    if num_chains > letters.len() {
-        return Ok(Labeled::TooManyChains(num_chains));
-    }
-    let used = &letters[..num_chains];
-
-    // Each atom's ID: its chain's letter, or its own unless that is now a
-    // chain's
-    let mut atom_id: Vec<char> = atoms
-        .iter()
-        .map(|a| match a.chain_id.chars().next() {
-            Some(c) if !used.contains(&c) => c,
-            _ => ' ',
-        })
-        .collect();
-    for (res, chain) in structure.residues.iter().zip(&structure.chain_of) {
-        if let Some(c) = chain {
-            for slot in &mut atom_id[res.first_atom..res.first_atom + res.num_atoms] {
-                *slot = letters[*c];
-            }
-        }
-    }
+    let structure = atoms::read_pdb(text)?;
+    let num_atoms = structure.atoms.len();
+    let (atom_id, num_chains) = match chain_letters(&structure) {
+        Lettering::Kept => return Ok(Labeled::Kept),
+        Lettering::NoChains => return Ok(Labeled::NoChains),
+        Lettering::TooManyChains(n) => return Ok(Labeled::TooManyChains(n)),
+        Lettering::Done { ids, chains } => (ids, chains),
+    };
 
     // `line` with column 22 set to `id`, unless it is already
     let set_column = |line: &str, id: char| -> Result<String> {
@@ -1173,8 +1216,8 @@ pub fn assign_chain_ids(text: &str) -> Result<Labeled> {
             out.push_str(line);
         }
     }
-    if i != atoms.len() {
-        bail!("read {} atoms but rewrote {i}", atoms.len());
+    if i != num_atoms {
+        bail!("read {num_atoms} atoms but rewrote {i}");
     }
     Ok(Labeled::Done {
         text: out,
@@ -1725,6 +1768,85 @@ mod tests {
         assert!(col[9..15].iter().all(|&c| c == 'B'));
         assert_eq!(&col[15..], &['W', 'I', ' ']);
         assert_eq!(assign_chain_ids(&got).unwrap(), Labeled::Kept);
+    }
+
+    #[test]
+    fn the_chain_rule_letters_an_atom_list_as_it_letters_a_pdb() {
+        // The GPCRmd shape above, as an atom list: the same IDs as column 22
+        let mut s = 0;
+        let mut lines = chain(&mut s, "MET ALA LYS", "P", 1, 0.0);
+        lines.extend(chain(&mut s, "GLY SER", "P", 1, 100.0));
+        for (res, id, x) in [
+            ("HOH", "W", 300.0),
+            ("SOD", "I", 400.0),
+            ("LIP", "A", 500.0),
+        ] {
+            s += 1;
+            lines.push(atom(s, "O", res, id, 1, [x, 0.0, 0.0]));
+        }
+        let text = lines.join("\n");
+        let Labeled::Done { text: got, .. } = assign_chain_ids(&text).unwrap() else {
+            panic!("not relettered");
+        };
+        let mut structure = atoms::read_pdb(&text).unwrap();
+        let Lettering::Done { ids, chains } = letter_chains(&mut structure) else {
+            panic!("not lettered");
+        };
+        assert_eq!(chains, 2);
+        assert_eq!(ids, column_22(&got));
+        let after: Vec<String> =
+            structure.atoms.iter().map(|a| a.chain.clone()).collect();
+        let want: Vec<String> = column_22(&got)
+            .iter()
+            .map(|&c| {
+                if c == ' ' {
+                    String::new()
+                } else {
+                    c.to_string()
+                }
+            })
+            .collect();
+        assert_eq!(after, want);
+        // a second pass keeps them
+        assert_eq!(letter_chains(&mut structure), Lettering::Kept);
+    }
+
+    #[test]
+    fn the_chain_rule_on_atom_lists_without_chains() {
+        let mut s = 0;
+        let text = chain(&mut s, "MET ALA LYS", " ", 1, 0.0).join("\n");
+        let mut structure = atoms::read_pdb(&text).unwrap();
+        assert!(matches!(
+            letter_chains(&mut structure),
+            Lettering::Done { chains: 1, .. }
+        ));
+        assert!(structure.atoms.iter().all(|a| a.chain == "A"));
+
+        let water = atom(1, "O", "HOH", " ", 1, [0.0; 3]);
+        let mut only_water = atoms::read_pdb(&water).unwrap();
+        assert_eq!(letter_chains(&mut only_water), Lettering::NoChains);
+        assert_eq!(only_water.atoms[0].chain, "");
+
+        assert_eq!(
+            chain_letters(&atoms::Structure::default()),
+            Lettering::NoChains
+        );
+    }
+
+    #[test]
+    fn too_many_chains_for_the_letters_leaves_an_atom_list_alone() {
+        let mut s = 0;
+        let mut lines = vec![];
+        for i in 0..=CHAIN_LETTERS.len() {
+            lines.extend(chain(&mut s, "GLY ALA", " ", 1, 100.0 * i as f64));
+        }
+        let mut structure = atoms::read_pdb(&lines.join("\n")).unwrap();
+        let before = structure.clone();
+        assert_eq!(
+            letter_chains(&mut structure),
+            Lettering::TooManyChains(CHAIN_LETTERS.len() + 1)
+        );
+        assert_eq!(structure, before);
     }
 
     #[test]
