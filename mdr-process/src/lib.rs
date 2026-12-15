@@ -1,3 +1,4 @@
+pub mod atoms;
 pub mod backfill;
 pub mod backfill_declared;
 pub mod backfill_uniprot;

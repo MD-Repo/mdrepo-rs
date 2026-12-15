@@ -41,7 +41,7 @@ use std::{
 };
 
 use crate::{
-    pdb_coords, psf_writer,
+    atoms, psf_writer,
     sequence::{self, PolymerType},
 };
 
@@ -109,60 +109,33 @@ struct Atom {
     charge: Option<i32>,
 }
 
-/// The ATOM/HETATM records of the first model. A coordinate that does not
-/// parse is an error (`pdb_coords`): it was read as 0.0 and published, an
-/// atom at the origin (mdrepo-rs#89).
+/// The ATOM/HETATM records of a pdb's first model. A coordinate that does
+/// not parse is an error (`atoms::read_pdb`): it was read as 0.0 and
+/// published, an atom at the origin (mdrepo-rs#89).
+#[cfg(test)]
 fn read_atoms(text: &str) -> Result<Vec<Atom>> {
-    let mut atoms = vec![];
-    for (i, line) in text.lines().enumerate() {
-        if line.starts_with("ENDMDL") {
-            break;
-        }
-        let hetatm = line.starts_with("HETATM");
-        if !(hetatm || line.starts_with("ATOM  ")) || !line.is_ascii() {
-            continue;
-        }
-        let col =
-            |a: usize, b: usize| line.get(a..b.min(line.len())).unwrap_or("").trim();
-        // Occupancy and B-factor only: a blank one takes the default
-        let num = |a: usize, b: usize, d: f64| col(a, b).parse::<f64>().unwrap_or(d);
-        let name = col(12, 16).to_string();
-        let charge = {
-            let c = col(78, 80);
-            let (digits, sign) = if c.ends_with('-') || c.ends_with('+') {
-                (&c[..c.len() - 1], if c.ends_with('-') { -1 } else { 1 })
-            } else {
-                (c, 1)
-            };
-            digits.parse::<i32>().ok().map(|n| n * sign)
-        };
-        atoms.push(Atom {
-            hetatm,
-            element: psf_writer::element_of(col(76, 78), &name),
-            name,
-            // cpptraj right-aligns a four-letter name in columns 17-20
-            resname: col(16, 21).to_string(),
-            chain: col(21, 22).to_string(),
-            resseq: col(22, 26).to_string(),
-            icode: col(26, 27).to_string(),
-            xyz: pdb_coords::read_xyz_at(i, line)?,
-            occupancy: num(54, 60, 1.0),
-            bfactor: num(60, 66, 0.0),
-            charge,
-        });
-    }
-    Ok(atoms)
+    Ok(atoms_of(&atoms::read_pdb(text)?))
 }
 
-/// The CRYST1 box: lengths and angles
-fn read_cell(text: &str) -> Option<([f64; 3], [f64; 3])> {
-    let line = text.lines().find(|l| l.starts_with("CRYST1"))?;
-    let num =
-        |a: usize, b: usize| line.get(a..b.min(line.len()))?.trim().parse::<f64>().ok();
-    Some((
-        [num(6, 15)?, num(15, 24)?, num(24, 33)?],
-        [num(33, 40)?, num(40, 47)?, num(47, 54)?],
-    ))
+/// The writer's view of each atom: an element for one written blank
+fn atoms_of(structure: &atoms::Structure) -> Vec<Atom> {
+    structure
+        .atoms
+        .iter()
+        .map(|a| Atom {
+            hetatm: a.hetatm,
+            element: psf_writer::element_of(&a.element, &a.name),
+            name: a.name.clone(),
+            resname: a.resname.clone(),
+            chain: a.chain.clone(),
+            resseq: a.resseq.clone(),
+            icode: a.icode.clone(),
+            xyz: a.xyz,
+            occupancy: a.occupancy,
+            bfactor: a.bfactor,
+            charge: a.charge,
+        })
+        .collect()
 }
 
 // --------------------------------------------------
@@ -278,11 +251,20 @@ pub fn mmcif_text(
     input: &MmcifInput,
     bonds: &[(usize, usize)],
 ) -> Result<(String, MmcifCounts)> {
-    let atoms = read_atoms(pdb)?;
+    mmcif_text_of(&atoms::read_pdb(pdb)?, input, bonds)
+}
+
+/// The mmCIF text for a structure's atoms and box
+pub fn mmcif_text_of(
+    structure: &atoms::Structure,
+    input: &MmcifInput,
+    bonds: &[(usize, usize)],
+) -> Result<(String, MmcifCounts)> {
+    let atoms = atoms_of(structure);
     if atoms.is_empty() {
         bail!("no atoms");
     }
-    let (chains, residues) = sequence::residue_layout(pdb)?;
+    let (chains, residues) = sequence::residue_layout_of(structure);
     let num_res_atoms: usize = residues.iter().map(|r| r.num_atoms).sum();
     if num_res_atoms != atoms.len() {
         bail!("{} atoms but {num_res_atoms} in residues", atoms.len());
@@ -451,8 +433,9 @@ pub fn mmcif_text(
     );
     // GROMACS writes CRYST1 1.000 1.000 1.000 for no box: not a box
     // (`sequence::MIN_CELL_EDGE`'s reasoning), so no _cell
-    if let Some((len, ang)) =
-        read_cell(pdb).filter(|(len, _)| len.iter().all(|&l| l >= 10.0))
+    if let Some((len, ang)) = structure
+        .cell
+        .filter(|(len, _)| len.iter().all(|&l| l >= 10.0))
     {
         write_pairs(
             &mut out,
@@ -992,22 +975,22 @@ fn split_cif(line: &str) -> Vec<String> {
     vals
 }
 
-/// Write `path` from `pdb`'s text and check it reads back as the pdb's
-/// atoms; a file that does not is removed
+/// Write `path` from a structure and check it reads back as its atoms; a
+/// file that does not is removed
 fn write_checked(
     path: &Path,
-    pdb: &str,
+    structure: &atoms::Structure,
     input: &MmcifInput,
     bonds: &[(usize, usize)],
 ) -> Result<MmcifCounts> {
-    let (text, counts) = mmcif_text(pdb, input, bonds)?;
-    let atoms = read_atoms(pdb)?;
+    let (text, counts) = mmcif_text_of(structure, input, bonds)?;
+    let atoms = &structure.atoms;
     fs::write(path, &text)?;
     let back = read_back(&fs::read_to_string(path)?);
     let ok = match &back {
         Ok(back) => {
             back.len() == atoms.len()
-                && back.iter().zip(&atoms).all(|((n, r, xyz), a)| {
+                && back.iter().zip(atoms).all(|((n, r, xyz), a)| {
                     *n == a.name
                         && *r == a.resname
                         && (0..3).all(|k| (xyz[k] - a.xyz[k]).abs() < 0.0006)
@@ -1018,7 +1001,7 @@ fn write_checked(
     if !ok {
         let _ = fs::remove_file(path);
         bail!(
-            "{} did not read back as the pdb's {} atoms ({})",
+            "{} did not read back as the structure's {} atoms ({})",
             path.display(),
             atoms.len(),
             back.map(|b| format!("{} read", b.len()))
@@ -1063,8 +1046,12 @@ pub fn write_mmcifs(
             .filter_map(|&(i, j)| Some((*to_min.get(&i)?, *to_min.get(&j)?)))
             .collect()
     };
-    let full = write_checked(full_mmcif, &full_text, input, &bonds)?;
-    let min = match write_checked(min_mmcif, &min_text, input, &min_bonds) {
+    let full_structure = atoms::read_pdb(&full_text)
+        .map_err(|e| anyhow!("{}: {e}", full_pdb.display()))?;
+    let min_structure = atoms::read_pdb(&min_text)
+        .map_err(|e| anyhow!("{}: {e}", min_pdb.display()))?;
+    let full = write_checked(full_mmcif, &full_structure, input, &bonds)?;
+    let min = match write_checked(min_mmcif, &min_structure, input, &min_bonds) {
         Ok(c) => c,
         Err(e) => {
             let _ = fs::remove_file(full_mmcif);
@@ -1385,5 +1372,49 @@ mod tests {
         assert_eq!((f.num_atoms, m.num_atoms), (24, 22));
         assert!(dir.path().join("minimal.mmcif").is_file());
         Ok(())
+    }
+
+    #[test]
+    fn a_pdb_and_its_atom_list_give_the_same_text() {
+        let pdb = dimer();
+        let input = MmcifInput {
+            entry_id: "MDR00000001".into(),
+            ..Default::default()
+        };
+        let structure = atoms::read_pdb(&pdb).unwrap();
+        let (a, ca) = mmcif_text(&pdb, &input, &[(0, 3)]).unwrap();
+        let (b, cb) = mmcif_text_of(&structure, &input, &[(0, 3)]).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(ca, cb);
+    }
+
+    #[test]
+    fn an_atom_list_holds_what_a_pdb_cannot() {
+        // #141: a five-letter ligand code (the CCD's A1CIU), a long atom
+        // name, a residue number past 9,999 and a coordinate past 9,999 A
+        // reach the mmCIF from an atom list
+        let mut structure = atoms::read_pdb(&dimer()).unwrap();
+        for a in structure.atoms.iter_mut().filter(|a| a.resname == "LIG") {
+            a.resname = "A1CIU".into();
+            a.resseq = "12345".into();
+            a.resnum = 12345;
+        }
+        structure.atoms[20].name = "C1234".into();
+        structure.atoms[20].xyz[0] = -12345.678;
+        let (text, counts) =
+            mmcif_text_of(&structure, &MmcifInput::default(), &[]).unwrap();
+        assert_eq!(counts.residues_by_comp.get("A1CIU"), Some(&1));
+        let back = read_back(&text).unwrap();
+        assert_eq!(back.len(), 24);
+        assert_eq!(back[20].0, "C1234");
+        assert_eq!(back[20].1, "A1CIU");
+        assert!((back[20].2[0] + 12345.678).abs() < 1e-9);
+        assert!(text.contains(" 12345 "), "auth_seq_id");
+
+        // and the written file is checked against the list, not a pdb
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("full.mmcif");
+        let c = write_checked(&path, &structure, &MmcifInput::default(), &[]).unwrap();
+        assert_eq!(c, counts);
     }
 }

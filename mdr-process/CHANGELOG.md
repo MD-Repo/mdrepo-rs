@@ -11,6 +11,23 @@ Bump the version in `mdr-process/Cargo.toml` in the same PR as the change:
   database or iRODS, or in its command line;
 - **patch** (0.2.0 -> 0.2.1) for everything else.
 
+## 0.48.1 (unreleased)
+
+- **The mmCIF writer and the chain splitter read one atom list, not PDB
+  text** (#141 part 2, first step). New module `atoms`: a structure is a
+  list of atoms and a box, and `atoms::read_pdb` is the one PDB reader
+  behind both (`sequence` and `mmcif_writer` each had their own). New
+  entry points take that list: `mmcif_writer::mmcif_text_of`,
+  `sequence::residue_layout_of`, `sequence::chains_of`. The next step adds
+  a second source, the topology's per-atom table (`full.atoms.tsv`) with
+  frame 1 of full.xtc. No output changes: on 9,768 real backfill sims
+  (all of b15, 300 from each of b00-b14, and the 268 with a full.pdb over
+  8 MB) `write-mmcif`, `sequence` and `label-chains` give byte-identical
+  results before and after. One error changes: an ATOM/HETATM line that
+  is not ASCII is now "line N: not ASCII" in both, where the mmCIF writer
+  skipped it (then failed on the atom count) and the splitter read its
+  columns at the wrong bytes.
+
 ## 0.48.0 (unreleased)
 
 - **`process --add-replicates-simulation-id <id> <dir>` adds an upload's

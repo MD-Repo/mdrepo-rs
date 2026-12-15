@@ -71,7 +71,7 @@
 //! MDAnalysis do) turns `NALA` into `ALA` but `CYSP` into `YSP`. Column 17 is
 //! the alternate-location flag in the standard; processed files never use it.
 
-use crate::pdb_coords;
+use crate::atoms;
 use anyhow::{Result, anyhow, bail};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -347,7 +347,14 @@ impl Cell {
         })
     }
 
+    /// A structure's cell, if it describes a box
+    fn of(cell: Option<([f64; 3], [f64; 3])>) -> Option<Cell> {
+        let (lengths, angles) = cell?;
+        Cell::new(lengths, angles)
+    }
+
     /// The first CRYST1 record in `text`, if it describes a box
+    #[cfg(test)]
     fn read(text: &str) -> Option<Cell> {
         let line = text.lines().find(|l| l.starts_with("CRYST1"))?;
         let field = |a: usize, b: usize| -> Option<f64> {
@@ -425,42 +432,39 @@ struct PdbAtom {
 
 /// The ATOM and HETATM records of the first MODEL, in file order
 fn read_atoms(text: &str) -> Result<Vec<PdbAtom>> {
-    let mut atoms = vec![];
-    for (i, line) in text.lines().enumerate() {
-        if line.starts_with("ENDMDL") {
-            break;
-        }
-        if !(line.starts_with("ATOM  ") || line.starts_with("HETATM")) {
-            continue;
-        }
-        let col = |a: usize, b: usize| line.get(a..b.min(line.len())).unwrap_or("");
-        let res_seq = col(22, 26)
-            .trim()
-            .parse::<i32>()
-            .map_err(|e| anyhow!("line {}: residue number: {e}: {line:?}", i + 1))?;
-        let name = col(12, 16).trim().to_uppercase();
-        let element = match col(76, 78).trim() {
-            // A massless site (Amber EP1/EPW, CHARMM LP1/LPA) has no element
-            "" if name.starts_with("EP") || name.starts_with("LP") => String::new(),
-            "" => name
-                .trim_start_matches(|c: char| c.is_ascii_digit())
-                .chars()
-                .take(1)
-                .collect(),
-            e => e.to_uppercase(),
-        };
-        atoms.push(PdbAtom {
-            element,
-            name,
-            res_name: col(16, 21).trim().to_uppercase(),
-            // Trimmed: a blank chain ID is stored as "", not " " (md_chain)
-            chain_id: col(21, 22).trim().to_string(),
-            res_seq,
-            ins_code: col(26, 27).chars().next().unwrap_or(' '),
-            xyz: pdb_coords::read_xyz_at(i, line)?,
-        });
-    }
-    Ok(atoms)
+    Ok(atoms_of(&atoms::read_pdb(text)?))
+}
+
+/// The splitter's view of each atom: names upper-cased, and an element for
+/// one written blank
+fn atoms_of(structure: &atoms::Structure) -> Vec<PdbAtom> {
+    structure
+        .atoms
+        .iter()
+        .map(|a| {
+            let name = a.name.to_uppercase();
+            let element = match a.element.as_str() {
+                // A massless site (Amber EP1/EPW, CHARMM LP1/LPA) has no element
+                "" if name.starts_with("EP") || name.starts_with("LP") => String::new(),
+                "" => name
+                    .trim_start_matches(|c: char| c.is_ascii_digit())
+                    .chars()
+                    .take(1)
+                    .collect(),
+                e => e.to_uppercase(),
+            };
+            PdbAtom {
+                element,
+                name,
+                res_name: a.resname.to_uppercase(),
+                // Trimmed: a blank chain ID is stored as "", not " " (md_chain)
+                chain_id: a.chain.clone(),
+                res_seq: a.resnum,
+                ins_code: a.icode.chars().next().unwrap_or(' '),
+                xyz: a.xyz,
+            }
+        })
+        .collect()
 }
 
 /// Group atoms into residues, in file order
@@ -564,6 +568,11 @@ pub fn chains_from_text(text: &str) -> Result<Vec<Chain>> {
     Ok(Structure::read(text)?.chains)
 }
 
+/// The polymer chains of a structure's atoms
+pub fn chains_of(structure: &atoms::Structure) -> Vec<Chain> {
+    Structure::of(structure).chains
+}
+
 /// A structure's residues, and the chains made of them
 struct Structure {
     residues: Vec<Residue>,
@@ -577,8 +586,12 @@ struct Structure {
 
 impl Structure {
     fn read(text: &str) -> Result<Structure> {
-        let cell = Cell::read(text);
-        let residues = residues(&read_atoms(text)?);
+        Ok(Structure::of(&atoms::read_pdb(text)?))
+    }
+
+    fn of(structure: &atoms::Structure) -> Structure {
+        let cell = Cell::of(structure.cell);
+        let residues = residues(&atoms_of(structure));
         let polymer: Vec<usize> = (0..residues.len())
             .filter(|&i| !matches!(residues[i].kind(), Kind::Water | Kind::Ion))
             .collect();
@@ -614,12 +627,12 @@ impl Structure {
             }
         }
 
-        Ok(Structure {
+        Structure {
             residues,
             chains,
             in_chain,
             chain_of,
-        })
+        }
     }
 }
 
@@ -985,7 +998,15 @@ pub struct ResidueInfo {
 
 /// The chains of PDB text, and every residue (`ResidueInfo`) in file order
 pub fn residue_layout(text: &str) -> Result<(Vec<Chain>, Vec<ResidueInfo>)> {
-    let structure = Structure::read(text)?;
+    Ok(residue_layout_of(&atoms::read_pdb(text)?))
+}
+
+/// The chains of a structure's atoms, and every residue (`ResidueInfo`) in
+/// order
+pub fn residue_layout_of(
+    structure: &atoms::Structure,
+) -> (Vec<Chain>, Vec<ResidueInfo>) {
+    let structure = Structure::of(structure);
     let residues = structure
         .residues
         .iter()
@@ -1001,7 +1022,7 @@ pub fn residue_layout(text: &str) -> Result<(Vec<Chain>, Vec<ResidueInfo>)> {
             }
         })
         .collect();
-    Ok((structure.chains, residues))
+    (structure.chains, residues)
 }
 
 // --------------------------------------------------
@@ -1427,6 +1448,45 @@ mod tests {
 
     fn hetatm(line: String) -> String {
         line.replacen("ATOM  ", "HETATM", 1)
+    }
+
+    #[test]
+    fn a_pdb_and_its_atom_list_give_the_same_chains() {
+        let mut lines = chain4("ALA GLY SER");
+        lines.extend(chain4("ALA GLY").iter().map(|l| {
+            // a second chain, far away along y
+            l.replacen(" A   ", " B   ", 1).replacen(
+                "   0.000   0.000",
+                "  50.000   0.000",
+                1,
+            )
+        }));
+        let text = lines.join("\n") + "\nEND\n";
+        let structure = atoms::read_pdb(&text).unwrap();
+        assert_eq!(chains_of(&structure), chains_from_text(&text).unwrap());
+        assert_eq!(
+            residue_layout_of(&structure),
+            residue_layout(&text).unwrap()
+        );
+        assert_eq!(chains_of(&structure).len(), 2);
+    }
+
+    #[test]
+    fn an_atom_list_takes_residue_numbers_past_9999() {
+        // #141: a PDB's four columns wrap past 9,999; an atom list does not
+        let text = chain4("ALA GLY SER").join("\n");
+        let mut structure = atoms::read_pdb(&text).unwrap();
+        for a in &mut structure.atoms {
+            a.resnum += 9998;
+            a.resseq = a.resnum.to_string();
+        }
+        let chains = chains_of(&structure);
+        assert_eq!(chains.len(), 1);
+        assert_eq!(
+            (chains[0].first_residue, chains[0].last_residue),
+            (9999, 10001)
+        );
+        assert_eq!(chains[0].sequence, "AGS");
     }
 
     /// A backbone residue (N, CA, C) whose C sits 1.33 A before the next N
