@@ -125,7 +125,7 @@ pub fn fetch_originals(
 }
 
 // --------------------------------------------------
-fn irods_fetch(irods_path: &Path, local_path: &Path) -> Result<()> {
+pub(crate) fn irods_fetch(irods_path: &Path, local_path: &Path) -> Result<()> {
     if file_exists(local_path) {
         debug!(
             r#"Already downloaded "{}""#,
