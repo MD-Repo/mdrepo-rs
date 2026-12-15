@@ -11,6 +11,23 @@ Bump the version in `mdr-process/Cargo.toml` in the same PR as the change:
   database or iRODS, or in its command line;
 - **patch** (0.2.0 -> 0.2.1) for everything else.
 
+## 0.50.0 (unreleased)
+
+- **`update-metadata` replaces a simulation's metadata text without
+  reprocessing it.** `mdr-process update-metadata SIM_ID --meta FILE`
+  updates the description, short description, run commands, force field,
+  force-field comments and protonation method in `md_simulation`, and
+  replaces the `mdrepo-metadata.toml` uploaded beside the original files
+  with one `gocmd put --verify_checksum`, then its size and md5 in
+  `md_uploaded_file`. The upload is skipped when the md5 recorded for the
+  file already matches. The row's timestep, temperature and declared frame
+  spacing must equal the file's, or it refuses, naming the fields (those
+  need `reprocess`). The file must describe the simulation: by its alias,
+  or, where the row's alias is missing or in an older form, by naming a
+  structure and topology among its uploaded files, in which case the alias
+  is updated too. `--dry-run` says what would change. A wrong sentence in about 500 PNNL descriptions on staging
+  would otherwise have cost a full reprocess of each.
+
 ## 0.49.0 (unreleased)
 
 - **The mmCIF pair is written from the topology's atom tables and frame 1

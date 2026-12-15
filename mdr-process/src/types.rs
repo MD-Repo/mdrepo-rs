@@ -93,6 +93,12 @@ pub enum Command {
     /// Reprocess an existing simulation
     Reprocess(ReprocessArgs),
 
+    /// Replace an existing simulation's metadata text (description, short
+    /// description, run commands, force field and its comments, protonation
+    /// method) in the database and its uploaded mdrepo-metadata.toml, without
+    /// reprocessing; any other field changing is refused
+    UpdateMetadata(UpdateMetadataArgs),
+
     /// Use ticket ID to download and process
     Ticket(TicketArgs),
 
@@ -574,6 +580,34 @@ pub struct ReprocessArgs {
     /// Streams python-irodsclient may open for a single `put`
     #[arg(long, value_name = "N", default_value_t = DEFAULT_PUSH_TRANSFER_THREADS)]
     pub transfer_threads: usize,
+}
+
+// --------------------------------------------------
+#[derive(Debug, Parser)]
+pub struct UpdateMetadataArgs {
+    /// Simulation ID
+    #[arg(value_name = "SIM_ID")]
+    pub simulation_id: String,
+
+    /// The corrected mdrepo-metadata.toml
+    #[arg(short, long, value_name = "META")]
+    pub meta: PathBuf,
+
+    /// Server
+    #[arg(short, long, value_name = "SERVER", default_value = "staging")]
+    pub server: Server,
+
+    /// Check the metadata as an agent import's (see `process --agent-imported`)
+    #[arg(long)]
+    pub agent_imported: bool,
+
+    /// Allow metadata with no PDB or UniProt IDs
+    #[arg(long)]
+    pub no_id: bool,
+
+    /// Say what would change and write nothing
+    #[arg(short, long)]
+    pub dry_run: bool,
 }
 
 // --------------------------------------------------
