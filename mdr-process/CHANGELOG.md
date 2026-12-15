@@ -11,6 +11,26 @@ Bump the version in `mdr-process/Cargo.toml` in the same PR as the change:
   database or iRODS, or in its command line;
 - **patch** (0.2.0 -> 0.2.1) for everything else.
 
+## 0.50.0 (unreleased)
+
+- **An import's chains come from the topology's atom tables** (#141 part
+  2), when the tables are there and agree with the PDBs (as for the mmCIF
+  in 0.49.0): the chain IDs written into `full.pdb` and `minimal.pdb`, and
+  the chains of `md_chain`, `sequence.fasta` and the ligands' placement.
+  Otherwise everything comes from the PDBs, as before.
+  - A chain the topology names keeps its letter, by the chain rule: a
+    GROMACS `.tpr`'s pdb2gmx chain (`Protein_chain_B`) stays B where gmx
+    wrote the chain blank and it was lettered A (Ken, 2026-12-15). Of 330
+    real sims, 8 change this way (B, G or F instead of A); the rest are
+    the same.
+  - An atom outside every chain (ligand, ion, water) keeps the ID in the
+    PDB unless that is now a chain's: gmx writes a ligand as chain B,
+    which a `.tpr` does not state.
+  - `md_chain`'s residue numbers past 9,999 are no longer wrapped.
+  - New: `process::label_chains_in` (replaces `label_chains` in an
+    import; `standardize` is unchanged), `sequence::set_chain_ids` (the
+    writer `assign_chain_ids` now uses) and `sequence::atoms_in_chains`.
+
 ## 0.49.0 (unreleased)
 
 - **The mmCIF pair is written from the topology's atom tables and frame 1

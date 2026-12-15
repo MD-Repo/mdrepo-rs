@@ -568,6 +568,21 @@ pub fn chains_of(structure: &atoms::Structure) -> Vec<Chain> {
     Structure::of(structure).chains
 }
 
+/// For each atom of a structure, whether it is in one of its polymer
+/// chains (caps included), as [`chain_letters`] decides
+pub fn atoms_in_chains(structure: &atoms::Structure) -> Vec<bool> {
+    let s = Structure::of(structure);
+    let mut out = vec![false; structure.atoms.len()];
+    for (res, chain) in s.residues.iter().zip(&s.chain_of) {
+        if chain.is_some() {
+            for slot in &mut out[res.first_atom..res.first_atom + res.num_atoms] {
+                *slot = true;
+            }
+        }
+    }
+    out
+}
+
 /// A structure's residues, and the chains made of them
 struct Structure {
     residues: Vec<Residue>,
@@ -1147,14 +1162,24 @@ pub fn assign_chain_ids(text: &str) -> Result<Labeled> {
         return Ok(Labeled::SeveralModels);
     }
     let structure = atoms::read_pdb(text)?;
-    let num_atoms = structure.atoms.len();
     let (atom_id, num_chains) = match chain_letters(&structure) {
         Lettering::Kept => return Ok(Labeled::Kept),
         Lettering::NoChains => return Ok(Labeled::NoChains),
         Lettering::TooManyChains(n) => return Ok(Labeled::TooManyChains(n)),
         Lettering::Done { ids, chains } => (ids, chains),
     };
+    Ok(Labeled::Done {
+        text: set_chain_ids(text, &atom_id)?,
+        chains: num_chains,
+    })
+}
 
+/// PDB text with each ATOM/HETATM record's chain ID (column 22) set to
+/// `ids`, one per atom in file order (' ' for blank), and each TER record
+/// to the ID of the atom before it. Only the first MODEL is read and only
+/// column 22 changes; line endings are kept. An error unless `ids` has one
+/// ID per atom.
+pub fn set_chain_ids(text: &str, ids: &[char]) -> Result<String> {
     // `line` with column 22 set to `id`, unless it is already
     let set_column = |line: &str, id: char| -> Result<String> {
         let (body, end) = match line.strip_suffix("\r\n") {
@@ -1198,7 +1223,9 @@ pub fn assign_chain_ids(text: &str) -> Result<Labeled> {
             in_model = false;
         }
         if in_model && (line.starts_with("ATOM  ") || line.starts_with("HETATM")) {
-            let id = atom_id[i];
+            let Some(&id) = ids.get(i) else {
+                bail!("{} chain IDs for more atoms", ids.len());
+            };
             i += 1;
             last = Some(id);
             out.push_str(&set_column(line, id)?);
@@ -1216,13 +1243,10 @@ pub fn assign_chain_ids(text: &str) -> Result<Labeled> {
             out.push_str(line);
         }
     }
-    if i != num_atoms {
-        bail!("read {num_atoms} atoms but rewrote {i}");
+    if i != ids.len() {
+        bail!("{} chain IDs for {i} atoms", ids.len());
     }
-    Ok(Labeled::Done {
-        text: out,
-        chains: num_chains,
-    })
+    Ok(out)
 }
 
 // --------------------------------------------------
@@ -1696,7 +1720,7 @@ mod tests {
         assert_eq!(got.len(), text.len());
         for (a, b) in text.lines().zip(got.lines()).filter(|(a, _)| a.len() > 22) {
             assert_eq!(a.len(), b.len());
-            assert_eq!(a[..21], b[..21]);
+            assert_eq!(a.get(..21), b.get(..21));
             assert_eq!(a[22..], b[22..]);
         }
         // Read back: the same chains, now with their letters
@@ -2995,5 +3019,120 @@ mod tests {
         let got = chains(&lines);
         assert_eq!(got.len(), 1);
         assert_eq!(residues_of(&got[0]), ["MET", "ALA"]);
+    }
+
+    // ---- set_chain_ids, atoms_in_chains (mdrepo-rs#141)
+
+    /// A three-residue backbone chain (chain ID `id`), a water, and TER
+    /// after the chain
+    fn chain_and_water(id: char, end: &str) -> String {
+        let mut lines = vec![];
+        let mut s = 0;
+        for (i, res) in ["MET", "ALA", "GLY"].iter().enumerate() {
+            for (name, dx) in [("N", 0.0), ("CA", 1.2), ("C", 2.47)] {
+                s += 1;
+                lines.push(format!(
+                    "ATOM  {s:>5} {name:<4} {res:>3} {id}{:>4}    {:>8.3}{:>8.3}{:>8.3}  1.00  0.00",
+                    i + 1,
+                    3.8 * i as f64 + dx,
+                    0.0,
+                    0.0
+                ));
+            }
+        }
+        lines.push(format!("TER   {:>5}      GLY {id}   3", s + 1));
+        lines.push(format!(
+            "HETATM{:>5} O    HOH {id}   9    {:>8.3}{:>8.3}{:>8.3}  1.00  0.00",
+            s + 2,
+            300.0,
+            0.0,
+            0.0
+        ));
+        lines.push("END".into());
+        lines.join(end) + end
+    }
+
+    #[test]
+    fn set_chain_ids_sets_column_22_and_the_ter_after() {
+        let text = chain_and_water(' ', "\n");
+        let mut ids = vec!['G'; 9];
+        ids.push('W');
+        let out = set_chain_ids(&text, &ids).unwrap();
+        assert_eq!(out, chain_and_water('G', "\n").replace("HOH G", "HOH W"));
+        // only column 22 changed
+        for (a, b) in text.lines().zip(out.lines()) {
+            assert_eq!(a.len(), b.len());
+            assert_eq!(a.get(..21), b.get(..21));
+            assert_eq!(a.get(22..), b.get(22..));
+        }
+    }
+
+    #[test]
+    fn set_chain_ids_keeps_crlf() {
+        let text = chain_and_water('A', "\r\n");
+        let out = set_chain_ids(&text, &['B'; 10]).unwrap();
+        assert_eq!(out, chain_and_water('B', "\r\n"));
+    }
+
+    #[test]
+    fn set_chain_ids_to_blank() {
+        let text = chain_and_water('A', "\n");
+        let out = set_chain_ids(&text, &[' '; 10]).unwrap();
+        assert_eq!(out, chain_and_water(' ', "\n"));
+    }
+
+    #[test]
+    fn set_chain_ids_unchanged_is_the_same_text() {
+        let text = chain_and_water('A', "\n");
+        assert_eq!(set_chain_ids(&text, &['A'; 10]).unwrap(), text);
+    }
+
+    #[test]
+    fn set_chain_ids_wants_one_id_per_atom() {
+        let text = chain_and_water('A', "\n");
+        let few = set_chain_ids(&text, &['A'; 9]).unwrap_err().to_string();
+        assert!(few.contains("9 chain IDs for more atoms"), "{few}");
+        let many = set_chain_ids(&text, &['A'; 11]).unwrap_err().to_string();
+        assert!(many.contains("11 chain IDs for 10 atoms"), "{many}");
+    }
+
+    #[test]
+    fn set_chain_ids_reads_only_the_first_model() {
+        let one = chain_and_water('A', "\n").replace("END\n", "");
+        let text =
+            format!("MODEL        1\n{one}ENDMDL\nMODEL        2\n{one}ENDMDL\n");
+        let out = set_chain_ids(&text, &['C'; 10]).unwrap();
+        let (first, second) = out.split_once("MODEL        2").unwrap();
+        assert!(first.contains("MET C   1"));
+        assert!(second.contains("MET A   1"));
+    }
+
+    #[test]
+    fn assign_chain_ids_is_set_chain_ids_with_the_rule() {
+        let text = chain_and_water(' ', "\n");
+        let Labeled::Done { text: out, chains } = assign_chain_ids(&text).unwrap()
+        else {
+            panic!("not lettered");
+        };
+        assert_eq!(chains, 1);
+        let Lettering::Done { ids, .. } =
+            chain_letters(&atoms::read_pdb(&text).unwrap())
+        else {
+            panic!("not lettered");
+        };
+        assert_eq!(out, set_chain_ids(&text, &ids).unwrap());
+    }
+
+    #[test]
+    fn atoms_in_chains_marks_the_chain_not_the_water() {
+        let s = atoms::read_pdb(&chain_and_water('A', "\n")).unwrap();
+        let mut expected = vec![true; 9];
+        expected.push(false);
+        assert_eq!(atoms_in_chains(&s), expected);
+    }
+
+    #[test]
+    fn atoms_in_chains_of_nothing() {
+        assert!(atoms_in_chains(&atoms::Structure::default()).is_empty());
     }
 }

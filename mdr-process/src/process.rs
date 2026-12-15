@@ -1308,8 +1308,9 @@ pub fn process_trajectory(args: ProcessTrajectoryArgs) -> Result<ProcessedTrajec
     };
 
     // MDR-106: letter blank chain columns, before anything reads the chains
-    // (the psf's segments, md_chain's labels)
-    warnings.extend(label_chains(&full_pdb, &min_pdb)?);
+    // (the psf's segments, md_chain's labels); from the topology's atom
+    // tables when they agree with the pdbs (mdrepo-rs#141)
+    warnings.extend(label_chains_in(&trajectory_dir, &full_pdb, &min_pdb)?);
 
     let is_coarse_grained = check_coarse_grained(&full_pdb, &min_pdb)?;
 
@@ -1401,6 +1402,128 @@ pub fn process_trajectory(args: ProcessTrajectoryArgs) -> Result<ProcessedTrajec
         source_has_time_axis,
         warnings,
     })
+}
+
+// --------------------------------------------------
+/// Each atom's chain ID in full.pdb and in minimal.pdb (' ' for blank)
+type ChainIds = (Vec<char>, Vec<char>);
+
+/// The chain IDs for full.pdb and minimal.pdb from the topology's atom
+/// tables in `dir` (mdrepo-rs#141), one per atom (' ' for blank): each
+/// table's chains lettered by the chain rule (`MmcifAtoms::from_tables`).
+/// `Ok(None)` when there are no tables; `Err(why)` when they are there but
+/// cannot be used: unreadable, the pdbs unreadable, not agreeing with the
+/// pdbs (`mmcif_writer::agree`), or with chains that the rule left as
+/// read or that differ between full and minimal.
+fn table_chain_ids(
+    dir: &Path,
+    full_pdb: &Path,
+    min_pdb: &Path,
+) -> Result<Option<ChainIds>, String> {
+    use mmcif_writer::{MmcifAtoms, agree};
+    use sequence::Lettering;
+
+    if !["full.atoms.tsv", "minimal.atoms.tsv"]
+        .iter()
+        .all(|f| dir.join(f).is_file())
+    {
+        return Ok(None);
+    }
+    let tables = MmcifAtoms::from_tables(dir)
+        .map_err(|e| format!("the atom tables could not be read: {e}"))?;
+    let pdbs = MmcifAtoms::from_pdbs(full_pdb, min_pdb)
+        .map_err(|e| format!("the pdbs could not be read: {e}"))?;
+    agree(&tables.full, &pdbs.full).map_err(|e| format!("full: {e}"))?;
+    agree(&tables.min, &pdbs.min).map_err(|e| format!("minimal: {e}"))?;
+    for s in [&tables.full, &tables.min] {
+        match sequence::chain_letters(s) {
+            Lettering::Kept | Lettering::NoChains => {}
+            Lettering::TooManyChains(n) => {
+                return Err(format!("the tables have {n} chains"));
+            }
+            Lettering::Done { .. } => {
+                return Err("the tables' chains differ between full and minimal".into());
+            }
+        }
+    }
+    let key = |s: &crate::atoms::Structure| -> Vec<(String, Vec<String>)> {
+        sequence::chains_of(s)
+            .into_iter()
+            .map(|c| (c.label, c.residues))
+            .collect()
+    };
+    if key(&tables.full) != key(&tables.min) {
+        return Err("the tables' chains differ between full and minimal".into());
+    }
+    // A chain's atoms take the table's ID; any other atom (ligand, ion,
+    // water) keeps the pdb's unless that is now a chain's, as in the chain
+    // rule: gmx writes a ligand as chain B, which the .tpr does not state
+    let ids = |table: &crate::atoms::Structure, pdb: &crate::atoms::Structure| {
+        let first = |c: &str| c.chars().next().unwrap_or(' ');
+        let letters: Vec<char> = sequence::chains_of(table)
+            .iter()
+            .map(|c| first(&c.label))
+            .collect();
+        table
+            .atoms
+            .iter()
+            .zip(&pdb.atoms)
+            .zip(sequence::atoms_in_chains(table))
+            .map(|((t, p), in_chain)| {
+                let own = first(&p.chain);
+                if in_chain || own == ' ' || letters.contains(&own) {
+                    first(&t.chain)
+                } else {
+                    own
+                }
+            })
+            .collect::<Vec<char>>()
+    };
+    Ok(Some((
+        ids(&tables.full, &pdbs.full),
+        ids(&tables.min, &pdbs.min),
+    )))
+}
+
+/// MDR-106 + mdrepo-rs#141: give `full_pdb` and `min_pdb` their chain IDs.
+/// When the topology's atom tables in `dir` agree with them
+/// (`table_chain_ids`), each atom takes the table's ID: the topology's
+/// chains by the chain rule, so a .tpr's pdb2gmx chain B stays B where gmx
+/// wrote it blank (Ken, 2026-12-15), and the mmCIF and md_chain, read from
+/// the tables, agree with the pdbs. Else `label_chains`, from the pdbs.
+pub fn label_chains_in(
+    dir: &Path,
+    full_pdb: &Path,
+    min_pdb: &Path,
+) -> Result<Vec<String>> {
+    let (full_ids, min_ids) = match table_chain_ids(dir, full_pdb, min_pdb) {
+        Ok(Some(ids)) => ids,
+        Ok(None) => return label_chains(full_pdb, min_pdb),
+        Err(why) => {
+            info!("Chain IDs from the pdbs: {why}");
+            return label_chains(full_pdb, min_pdb);
+        }
+    };
+    let full_text = fs::read_to_string(full_pdb)?;
+    let min_text = fs::read_to_string(min_pdb)?;
+    let full_new = sequence::set_chain_ids(&full_text, &full_ids)?;
+    let min_new = sequence::set_chain_ids(&min_text, &min_ids)?;
+    for (path, old, new) in [
+        (full_pdb, full_text, full_new),
+        (min_pdb, min_text, min_new),
+    ] {
+        if new != old {
+            let tmp = path.with_extension("pdb.chains");
+            fs::write(&tmp, new)?;
+            fs::rename(&tmp, path)?;
+        }
+    }
+    debug!(
+        r#"Chain IDs of "{}" and "{}" set from the atom tables"#,
+        full_pdb.display(),
+        min_pdb.display()
+    );
+    Ok(vec![])
 }
 
 // --------------------------------------------------
@@ -2543,6 +2666,27 @@ pub fn make_trajectory_tarballs(
 }
 
 // --------------------------------------------------
+/// The polymer chains of a processed trajectory, for sequence.fasta,
+/// md_chain and the ligands' chains: from the topology's atom tables when
+/// `MmcifAtoms::for_dir` takes them (they agree with the pdbs, whose chain
+/// IDs `label_chains_in` set from them), as the mmCIF is (mdrepo-rs#141);
+/// else from full.pdb. The tables keep residue numbers past 9,999, which
+/// full.pdb wraps.
+fn structure_chains(
+    dir: &Path,
+    full_pdb: &Path,
+    min_pdb: &Path,
+) -> Result<Vec<sequence::Chain>> {
+    if let Ok((atoms, None)) = mmcif_writer::MmcifAtoms::for_dir(dir, full_pdb, min_pdb)
+        && atoms.source == mmcif_writer::AtomSource::Table
+    {
+        debug!("Chains from the atom tables");
+        return Ok(sequence::chains_of(&atoms.full));
+    }
+    sequence::chains_from_pdb(full_pdb)
+}
+
+// --------------------------------------------------
 /// Build the simulation payload, write it to `import.json`, and return it along
 /// with the warnings collected on the way.
 pub fn make_import_json(
@@ -2552,7 +2696,12 @@ pub fn make_import_json(
         get_file_hash(&args.input_dir.join(&args.meta.structure_file_name))?;
 
     let full_pdb = &args.example_trajectory.full_pdb;
-    let structure_chains = sequence::chains_from_pdb(full_pdb)?;
+    let example = args.example_trajectory;
+    let structure_chains = structure_chains(
+        Path::new(&example.directory_name),
+        &example.full_pdb,
+        &example.min_pdb,
+    )?;
     if structure_chains.is_empty() {
         bail!(
             r#"Failed to find a protein, DNA or RNA chain in structure "{}""#,
@@ -4643,6 +4792,404 @@ mod tests {
         assert!(warnings[0].contains("left as written"));
         assert_eq!(fs::read_to_string(&full)?, f);
         assert_eq!(fs::read_to_string(&min)?, m);
+        Ok(())
+    }
+
+    // ---- chain IDs and chains from the atom tables (mdrepo-rs#141)
+
+    /// `pdb` with each atom's chain ID set to `ids` (one per atom)
+    fn with_ids(pdb: &str, ids: &[char]) -> String {
+        sequence::set_chain_ids(pdb, ids).unwrap()
+    }
+
+    /// A processed trajectory's folder, as an import leaves it before the
+    /// chains are lettered: full.pdb (`full`), minimal.pdb (`full` without
+    /// its water, which comes last), and the atom tables and one-frame .xtc
+    /// files of the same atoms. `table_chains` is each full atom's chain in
+    /// the tables; `resnum` maps a pdb residue number to the table's.
+    fn table_folder(
+        full: &str,
+        table_chains: &[&str],
+        min_chains: Option<&[&str]>,
+        resnum: impl Fn(i32) -> i32,
+    ) -> tempfile::TempDir {
+        use crate::atoms::testing::{table_text, write_xtc};
+        let dir = tempfile::tempdir().unwrap();
+        let min: String = full
+            .lines()
+            .filter(|l| !l.contains("HOH"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        fs::write(dir.path().join("full.pdb"), full).unwrap();
+        fs::write(dir.path().join("minimal.pdb"), &min).unwrap();
+        let f = crate::atoms::read_pdb(full).unwrap();
+        let n_min = crate::atoms::read_pdb(&min).unwrap().atoms.len();
+        let min_chains = min_chains.unwrap_or(&table_chains[..n_min]);
+        for (prefix, n, chains) in [
+            ("full", f.atoms.len(), table_chains),
+            ("minimal", n_min, min_chains),
+        ] {
+            let rows: Vec<_> = f.atoms[..n]
+                .iter()
+                .zip(chains)
+                .enumerate()
+                .map(|(i, (a, chain))| {
+                    (
+                        a.name.as_str(),
+                        a.resname.as_str(),
+                        resnum(a.resnum),
+                        *chain,
+                        "C",
+                        0,
+                        i + 1,
+                    )
+                })
+                .collect();
+            fs::write(
+                dir.path().join(format!("{prefix}.atoms.tsv")),
+                table_text(&rows),
+            )
+            .unwrap();
+            let xyz: Vec<[f64; 3]> = f.atoms[..n].iter().map(|a| a.xyz).collect();
+            write_xtc(
+                &dir.path().join(format!("{prefix}.xtc")),
+                &xyz,
+                [[100.0, 0.0, 0.0], [0.0, 100.0, 0.0], [0.0, 0.0, 100.0]],
+            );
+        }
+        dir
+    }
+
+    fn label_in(dir: &Path) -> Result<Vec<String>> {
+        label_chains_in(dir, &dir.join("full.pdb"), &dir.join("minimal.pdb"))
+    }
+
+    /// Each atom's chain ID in a pdb ('' for blank)
+    fn pdb_ids(path: &Path) -> Vec<String> {
+        crate::atoms::read_pdb(&fs::read_to_string(path).unwrap())
+            .unwrap()
+            .atoms
+            .into_iter()
+            .map(|a| a.chain)
+            .collect()
+    }
+
+    fn chain_labels(dir: &Path) -> Vec<String> {
+        structure_chains(dir, &dir.join("full.pdb"), &dir.join("minimal.pdb"))
+            .unwrap()
+            .into_iter()
+            .map(|c| c.label)
+            .collect()
+    }
+
+    /// blank_pdb(true, "GLY SER"): 6 atoms of chain 1, 6 of chain 2, a water
+    fn per_atom(
+        first: &'static str,
+        second: &'static str,
+        water: &'static str,
+    ) -> Vec<&'static str> {
+        let mut v = vec![first; 6];
+        v.extend([second; 6]);
+        v.push(water);
+        v
+    }
+
+    #[test]
+    fn label_chains_in_without_tables_is_label_chains() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join("full.pdb"), blank_pdb(true, "GLY SER"))?;
+        fs::write(dir.path().join("minimal.pdb"), blank_pdb(false, "GLY SER"))?;
+        assert!(label_in(dir.path())?.is_empty());
+        assert_eq!(
+            pdb_ids(&dir.path().join("full.pdb")),
+            per_atom("A", "B", "")
+        );
+        assert_eq!(chain_labels(dir.path()), ["A", "B"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_topology_s_own_chain_letters_are_kept() -> Result<()> {
+        // gmx wrote blank chains; the .tpr's pdb2gmx chains are G and H
+        let dir = table_folder(
+            &blank_pdb(true, "GLY SER"),
+            &per_atom("G", "H", ""),
+            None,
+            |n| n,
+        );
+        assert!(label_in(dir.path())?.is_empty());
+        assert_eq!(
+            pdb_ids(&dir.path().join("full.pdb")),
+            per_atom("G", "H", "")
+        );
+        assert_eq!(
+            pdb_ids(&dir.path().join("minimal.pdb")),
+            per_atom("G", "H", "")[..12]
+        );
+        assert_eq!(chain_labels(dir.path()), ["G", "H"]);
+        // the mmCIF's chains are the same
+        let (atoms, why) = mmcif_writer::MmcifAtoms::for_dir(
+            dir.path(),
+            &dir.path().join("full.pdb"),
+            &dir.path().join("minimal.pdb"),
+        )?;
+        assert_eq!((atoms.source, why), (mmcif_writer::AtomSource::Table, None));
+        let ids: Vec<&str> =
+            atoms.full.atoms.iter().map(|a| a.chain.as_str()).collect();
+        assert_eq!(ids, per_atom("G", "H", ""));
+        Ok(())
+    }
+
+    #[test]
+    fn a_topology_s_letter_replaces_the_one_gmx_wrote() -> Result<()> {
+        // full.pdb already lettered A (MDR00002320); the .tpr says B
+        let pdb = with_ids(&blank_pdb(true, "GLY SER"), &per_atom_chars('A', 'C', ' '));
+        let dir = table_folder(&pdb, &per_atom("B", "C", ""), None, |n| n);
+        assert!(label_in(dir.path())?.is_empty());
+        assert_eq!(
+            pdb_ids(&dir.path().join("full.pdb")),
+            per_atom("B", "C", "")
+        );
+        assert_eq!(chain_labels(dir.path()), ["B", "C"]);
+        Ok(())
+    }
+
+    fn per_atom_chars(first: char, second: char, water: char) -> Vec<char> {
+        let mut v = vec![first; 6];
+        v.extend([second; 6]);
+        v.push(water);
+        v
+    }
+
+    #[test]
+    fn blank_table_chains_are_lettered_as_label_chains_would() -> Result<()> {
+        let dir = table_folder(
+            &blank_pdb(true, "GLY SER"),
+            &per_atom("", "", ""),
+            None,
+            |n| n,
+        );
+        assert!(label_in(dir.path())?.is_empty());
+        assert_eq!(
+            pdb_ids(&dir.path().join("full.pdb")),
+            per_atom("A", "B", "")
+        );
+        assert_eq!(chain_labels(dir.path()), ["A", "B"]);
+        Ok(())
+    }
+
+    #[test]
+    fn an_atom_outside_the_chains_keeps_the_pdb_s_id() -> Result<()> {
+        // gmx wrote the water (as for a ligand) in its own chain W, which
+        // the .tpr does not state
+        let pdb = with_ids(&blank_pdb(true, "GLY SER"), &per_atom_chars(' ', ' ', 'W'));
+        let dir = table_folder(&pdb, &per_atom("", "", ""), None, |n| n);
+        assert!(label_in(dir.path())?.is_empty());
+        assert_eq!(
+            pdb_ids(&dir.path().join("full.pdb")),
+            per_atom("A", "B", "W")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_outside_id_that_is_now_a_chain_s_is_blanked() -> Result<()> {
+        // the water was written as B, which the topology's second chain is
+        let pdb = with_ids(&blank_pdb(true, "GLY SER"), &per_atom_chars(' ', ' ', 'B'));
+        let dir = table_folder(&pdb, &per_atom("A", "B", ""), None, |n| n);
+        assert!(label_in(dir.path())?.is_empty());
+        assert_eq!(
+            pdb_ids(&dir.path().join("full.pdb")),
+            per_atom("A", "B", "")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tables_that_disagree_leave_it_to_label_chains() -> Result<()> {
+        let dir = table_folder(
+            &blank_pdb(true, "GLY SER"),
+            &per_atom("G", "H", ""),
+            None,
+            |n| n + 1,
+        );
+        assert!(
+            table_chain_ids(
+                dir.path(),
+                &dir.path().join("full.pdb"),
+                &dir.path().join("minimal.pdb")
+            )
+            .unwrap_err()
+            .contains("full:")
+        );
+        assert!(label_in(dir.path())?.is_empty());
+        assert_eq!(
+            pdb_ids(&dir.path().join("full.pdb")),
+            per_atom("A", "B", "")
+        );
+        assert_eq!(chain_labels(dir.path()), ["A", "B"]);
+        Ok(())
+    }
+
+    #[test]
+    fn unreadable_tables_leave_it_to_label_chains() -> Result<()> {
+        let dir = table_folder(
+            &blank_pdb(true, "GLY SER"),
+            &per_atom("G", "H", ""),
+            None,
+            |n| n,
+        );
+        fs::write(dir.path().join("full.atoms.tsv"), "not a table\n")?;
+        let why = table_chain_ids(
+            dir.path(),
+            &dir.path().join("full.pdb"),
+            &dir.path().join("minimal.pdb"),
+        )
+        .unwrap_err();
+        assert!(why.contains("could not be read"), "{why}");
+        assert!(label_in(dir.path())?.is_empty());
+        assert_eq!(
+            pdb_ids(&dir.path().join("full.pdb")),
+            per_atom("A", "B", "")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tables_whose_chains_differ_leave_it_to_label_chains() -> Result<()> {
+        let min = per_atom("G", "J", "");
+        let dir = table_folder(
+            &blank_pdb(true, "GLY SER"),
+            &per_atom("G", "H", ""),
+            Some(&min[..12]),
+            |n| n,
+        );
+        let why = table_chain_ids(
+            dir.path(),
+            &dir.path().join("full.pdb"),
+            &dir.path().join("minimal.pdb"),
+        )
+        .unwrap_err();
+        assert!(why.contains("differ between full and minimal"), "{why}");
+        assert!(label_in(dir.path())?.is_empty());
+        assert_eq!(
+            pdb_ids(&dir.path().join("full.pdb")),
+            per_atom("A", "B", "")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_one_table_is_no_tables() -> Result<()> {
+        let dir = table_folder(
+            &blank_pdb(true, "GLY SER"),
+            &per_atom("G", "H", ""),
+            None,
+            |n| n,
+        );
+        fs::remove_file(dir.path().join("minimal.atoms.tsv"))?;
+        assert_eq!(
+            table_chain_ids(
+                dir.path(),
+                &dir.path().join("full.pdb"),
+                &dir.path().join("minimal.pdb")
+            ),
+            Ok(None)
+        );
+        assert!(label_in(dir.path())?.is_empty());
+        assert_eq!(
+            pdb_ids(&dir.path().join("full.pdb")),
+            per_atom("A", "B", "")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn label_chains_in_twice_changes_nothing_more() -> Result<()> {
+        let dir = table_folder(
+            &blank_pdb(true, "GLY SER"),
+            &per_atom("G", "H", ""),
+            None,
+            |n| n,
+        );
+        label_in(dir.path())?;
+        let (f, m) = (
+            fs::read_to_string(dir.path().join("full.pdb"))?,
+            fs::read_to_string(dir.path().join("minimal.pdb"))?,
+        );
+        assert!(label_in(dir.path())?.is_empty());
+        assert_eq!(fs::read_to_string(dir.path().join("full.pdb"))?, f);
+        assert_eq!(fs::read_to_string(dir.path().join("minimal.pdb"))?, m);
+        Ok(())
+    }
+
+    #[test]
+    fn chains_from_the_tables_keep_numbers_past_9999() -> Result<()> {
+        // full.pdb wraps 10,001 to 1; the table does not
+        let dir = table_folder(
+            &blank_pdb(true, "GLY SER"),
+            &per_atom("", "", ""),
+            None,
+            |n| n + 10_000,
+        );
+        label_in(dir.path())?;
+        let chains = structure_chains(
+            dir.path(),
+            &dir.path().join("full.pdb"),
+            &dir.path().join("minimal.pdb"),
+        )?;
+        let ends: Vec<_> = chains
+            .iter()
+            .map(|c| (c.first_residue, c.last_residue))
+            .collect();
+        assert_eq!(ends, [(10_001, 10_002), (10_001, 10_002)]);
+        let from_pdb: Vec<_> = sequence::chains_from_pdb(&dir.path().join("full.pdb"))?
+            .iter()
+            .map(|c| (c.first_residue, c.last_residue))
+            .collect();
+        assert_eq!(from_pdb, [(1, 2), (1, 2)]);
+        // otherwise the same chains
+        assert_eq!(
+            chains.iter().map(|c| &c.sequence).collect::<Vec<_>>(),
+            ["MA", "GS"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn chains_without_tables_are_full_pdb_s() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join("full.pdb"), blank_pdb(true, "GLY SER"))?;
+        fs::write(dir.path().join("minimal.pdb"), blank_pdb(false, "GLY SER"))?;
+        let chains = structure_chains(
+            dir.path(),
+            &dir.path().join("full.pdb"),
+            &dir.path().join("minimal.pdb"),
+        )?;
+        assert_eq!(
+            chains,
+            sequence::chains_from_pdb(&dir.path().join("full.pdb"))?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn chains_from_disagreeing_tables_are_full_pdb_s() -> Result<()> {
+        let dir = table_folder(
+            &blank_pdb(true, "GLY SER"),
+            &per_atom("G", "H", ""),
+            None,
+            |n| n + 1,
+        );
+        let chains = structure_chains(
+            dir.path(),
+            &dir.path().join("full.pdb"),
+            &dir.path().join("minimal.pdb"),
+        )?;
+        assert_eq!(
+            chains,
+            sequence::chains_from_pdb(&dir.path().join("full.pdb"))?
+        );
         Ok(())
     }
 
