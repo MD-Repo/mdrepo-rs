@@ -2097,18 +2097,31 @@ fn standard_psfs(
 }
 
 // --------------------------------------------------
+/// Whether the minimal system is coarse-grained: as many protein atoms as
+/// protein residues. From minimal.atoms.tsv when `MmcifAtoms::for_dir` takes
+/// the tables (mdrepo-rs#141 part 3), else from minimal.pdb. Either way a
+/// coarse-grained pair gets its bead names fixed in the pdbs.
 pub fn check_coarse_grained(full_pdb: &Path, min_pdb: &Path) -> Result<bool> {
-    let structure = pdbrust::parse_pdb_file(min_pdb)
-        .map_err(|err| anyhow!("{}: {err}", min_pdb.display()))?;
-    let protein = structure.select("protein")?;
-    let total_atoms = protein.get_num_atoms();
-    let unique_residues: HashSet<_> = protein
-        .atoms
-        .iter()
-        .map(|a| (a.chain_id.clone(), a.residue_seq, a.ins_code))
-        .collect();
-    let num_residues = unique_residues.len();
-    let is_coarse_grained = total_atoms == num_residues;
+    let dir = min_pdb.parent().unwrap_or(Path::new("."));
+    let is_coarse_grained =
+        match mmcif_writer::MmcifAtoms::for_dir(dir, full_pdb, min_pdb) {
+            Ok((atoms, None)) if atoms.source == mmcif_writer::AtomSource::Table => {
+                debug!("Coarse-grained check from the atom tables");
+                coarse_grained(&atoms.min)
+            }
+            _ => {
+                let structure = pdbrust::parse_pdb_file(min_pdb)
+                    .map_err(|err| anyhow!("{}: {err}", min_pdb.display()))?;
+                let protein = structure.select("protein")?;
+                let total_atoms = protein.get_num_atoms();
+                let unique_residues: HashSet<_> = protein
+                    .atoms
+                    .iter()
+                    .map(|a| (a.chain_id.clone(), a.residue_seq, a.ins_code))
+                    .collect();
+                total_atoms == unique_residues.len()
+            }
+        };
     debug!(
         "Checking if coarse-grained ({})",
         if is_coarse_grained { "Yes" } else { "No" }
@@ -2121,6 +2134,24 @@ pub fn check_coarse_grained(full_pdb: &Path, min_pdb: &Path) -> Result<bool> {
     }
 
     Ok(is_coarse_grained)
+}
+
+// --------------------------------------------------
+/// [`check_coarse_grained`]'s rule on table atoms: the protein atoms (by
+/// pdbrust's own residue list, as its "protein" selection) number as many
+/// as their residues (chain, number, insertion code). No protein at all
+/// counts as coarse-grained, as it does on the pdb.
+fn coarse_grained(s: &crate::atoms::Structure) -> bool {
+    let protein: Vec<_> = s
+        .atoms
+        .iter()
+        .filter(|a| pdbrust::classify::is_standard_amino_acid(&a.resname))
+        .collect();
+    let residues: HashSet<_> = protein
+        .iter()
+        .map(|a| (&a.chain, a.resnum, &a.icode))
+        .collect();
+    protein.len() == residues.len()
 }
 
 // --------------------------------------------------
@@ -2215,6 +2246,7 @@ fn rename_bead_to_ca(line: &str, serials: &HashSet<i32>) -> Option<String> {
 
 // --------------------------------------------------
 pub fn get_rmsd_rmsf(
+    full_pdb: &Path,
     min_pdb: &Path,
     min_xtc: &Path,
     out_dir: &Path,
@@ -2228,18 +2260,39 @@ pub fn get_rmsd_rmsf(
     } else {
         debug!("Creating RMSD/RMSF file");
         let script = script_dir.join("get_rmsd_rmsf.py");
-        let mut cmd = Command::new(uv);
-        cmd.current_dir(script_dir).args([
-            "run",
-            script.to_string_lossy().as_ref(),
-            "--out-file",
-            out_file.to_string_lossy().as_ref(),
-            "--structure",
-            min_pdb.to_string_lossy().as_ref(),
-            "--trajectory",
-            min_xtc.to_string_lossy().as_ref(),
-        ]);
-        run_helper(&mut cmd, "Computing RMSD/RMSF")?;
+        let base = || {
+            let mut cmd = Command::new(uv);
+            cmd.current_dir(script_dir).args([
+                "run",
+                script.to_string_lossy().as_ref(),
+                "--out-file",
+                out_file.to_string_lossy().as_ref(),
+                "--trajectory",
+                min_xtc.to_string_lossy().as_ref(),
+            ]);
+            cmd
+        };
+        let pdb = min_pdb.to_string_lossy();
+        // The atom names and residues from minimal.atoms.tsv when the
+        // tables are taken (#141 part 3); the same values, checked on 338
+        // real simulations, without reading the pdb
+        match minimal_table(full_pdb, min_pdb) {
+            Some(table) => {
+                debug!("RMSD/RMSF from the atom table");
+                run_helper_new_or_old(
+                    base,
+                    &["--atoms", table.to_string_lossy().as_ref()],
+                    &["--structure", pdb.as_ref()],
+                    "Computing RMSD/RMSF",
+                    true,
+                )?;
+            }
+            None => {
+                let mut cmd = base();
+                cmd.args(["--structure", pdb.as_ref()]);
+                run_helper(&mut cmd, "Computing RMSD/RMSF")?;
+            }
+        }
 
         if !file_exists(&out_file) {
             bail!(r#"Failed to create "{}""#, out_file.display());
@@ -2303,6 +2356,7 @@ pub fn get_all_rmsd_rmsf(
         );
 
         let vals = get_rmsd_rmsf(
+            &trajectory.full_pdb,
             &trajectory.min_pdb,
             &trajectory.min_xtc,
             out_dir,
@@ -2716,29 +2770,28 @@ pub fn sample_trajectory(
     } else {
         debug!("Creating sampled trajectory");
         let sampler = script_dir.join("sample_trajectory.py");
-        let mut cmd = Command::new(uv);
-        cmd.current_dir(script_dir).args([
-            "run",
-            sampler.to_string_lossy().as_ref(),
-            "--trajectory",
-            min_xtc.to_string_lossy().as_ref(),
-            "--structure",
-            min_pdb.to_string_lossy().as_ref(),
-            "--outfile",
-            out_file.to_string_lossy().as_ref(),
-        ]);
-        debug!("Running {cmd:?}");
-        let output = cmd.output()?;
-
-        debug!("{}", str::from_utf8(&output.stdout)?);
-
-        if !output.status.success() {
-            bail!(
-                "Command failed ({}): {cmd:?}\n{}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
+        let base = || {
+            let mut cmd = Command::new(uv);
+            cmd.current_dir(script_dir).args([
+                "run",
+                sampler.to_string_lossy().as_ref(),
+                "--trajectory",
+                min_xtc.to_string_lossy().as_ref(),
+                "--outfile",
+                out_file.to_string_lossy().as_ref(),
+            ]);
+            cmd
+        };
+        // No structure: the xtc holds every coordinate the sample is made
+        // of (#141 part 3; byte-identical on 338 real simulations). An
+        // older script requires --structure, so it gets minimal.pdb.
+        run_helper_new_or_old(
+            base,
+            &[],
+            &["--structure", min_pdb.to_string_lossy().as_ref()],
+            "Sampling the trajectory",
+            false,
+        )?;
 
         if !file_exists(out_file) {
             bail!(r#"Failed to create "{}""#, out_file.display());
@@ -4776,6 +4829,21 @@ fn check_replicate_outputs(
 /// Run a helper script under `helper_timeout`, failing if it overruns or exits
 /// non-zero. Logs its stdout like the plain `cmd.output()` calls it replaces.
 fn run_helper(cmd: &mut Command, what: &str) -> Result<()> {
+    let output = run_helper_output(cmd, what)?;
+    if !output.status.success() {
+        bail!(
+            "Command failed ({}): {cmd:?}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(())
+}
+
+// --------------------------------------------------
+/// [`run_helper`] up to the exit status: the output of a run that finished
+/// in time, whatever its status, for a caller that reads the status itself
+fn run_helper_output(cmd: &mut Command, what: &str) -> Result<std::process::Output> {
     debug!("Running {cmd:?}");
     let limit = helper_timeout()?;
     let Some(output) = output_with_timeout(cmd, limit)? else {
@@ -4785,9 +4853,48 @@ fn run_helper(cmd: &mut Command, what: &str) -> Result<()> {
             limit.as_secs()
         );
     };
-
     debug!("{}", String::from_utf8_lossy(&output.stdout));
+    Ok(output)
+}
 
+// --------------------------------------------------
+/// Run a helper given `new` arguments (mdrepo-rs#141 part 3) and, when it
+/// exits 2 -- argparse's usage error, so a simulation-processing from before
+/// the arguments existed -- again with `old`. Any other failure is the
+/// helper's own and is returned as [`run_helper`] returns it.
+///
+/// `timed`: under the helper time limit, as [`run_helper`]; or not, for the
+/// sampler, which never had one (it opens a whole minimal.xtc).
+fn run_helper_new_or_old(
+    base: impl Fn() -> Command,
+    new: &[&str],
+    old: &[&str],
+    what: &str,
+    timed: bool,
+) -> Result<()> {
+    let run = |cmd: &mut Command| -> Result<std::process::Output> {
+        if timed {
+            run_helper_output(cmd, what)
+        } else {
+            debug!("Running {cmd:?}");
+            let output = cmd.output()?;
+            debug!("{}", String::from_utf8_lossy(&output.stdout));
+            Ok(output)
+        }
+    };
+    let mut cmd = base();
+    cmd.args(new);
+    let mut output = run(&mut cmd)?;
+    if output.status.code() == Some(2) {
+        warn!(
+            "{what}: the helper does not take {new:?} (simulation-processing \
+             too old?); running it with {old:?}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        cmd = base();
+        cmd.args(old);
+        output = run(&mut cmd)?;
+    }
     if !output.status.success() {
         bail!(
             "Command failed ({}): {cmd:?}\n{}",
@@ -4796,6 +4903,19 @@ fn run_helper(cmd: &mut Command, what: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+// --------------------------------------------------
+/// minimal.atoms.tsv beside `min_pdb`, when `MmcifAtoms::for_dir` takes the
+/// tables (they agree with the pdbs, or the pdbs cannot be read)
+fn minimal_table(full_pdb: &Path, min_pdb: &Path) -> Option<PathBuf> {
+    let dir = min_pdb.parent()?;
+    match mmcif_writer::MmcifAtoms::for_dir(dir, full_pdb, min_pdb) {
+        Ok((atoms, None)) if atoms.source == mmcif_writer::AtomSource::Table => {
+            Some(dir.join("minimal.atoms.tsv"))
+        }
+        _ => None,
+    }
 }
 
 // --------------------------------------------------
@@ -5308,6 +5428,225 @@ printf '{{"source": "guessed", "source_file": null, "atoms_from": "%s", "warning
             .map(str::to_string)
             .collect();
         (calls, fs::read_to_string(full_psf).unwrap())
+    }
+
+    /// A fake uv for get_rmsd_rmsf.py and sample_trajectory.py: records
+    /// each call in `calls`; `mode` "old" refuses --atoms and a missing
+    /// --structure with argparse's exit 2, "fail" exits 1 (a real failure)
+    fn fake_script_uv(dir: &Path, mode: &str) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let script_dir = dir.join("sp");
+        fs::create_dir_all(&script_dir).unwrap();
+        let uv = dir.join("uv");
+        fs::write(
+            &uv,
+            format!(
+                r#"#!/bin/sh
+echo "$*" >> {calls}
+mode={mode}
+case " $* " in *" --structure "*) structure=1;; esac
+case " $* " in *" --atoms "*) atoms=1;; esac
+if [ $mode = old ] && {{ [ -n "$atoms" ] || [ -z "$structure" ]; }}; then
+  echo "usage: error: the following arguments are required: -s/--structure" >&2; exit 2
+fi
+if [ $mode = fail ]; then echo "Trajectory RMSF val 900 greater than 500" >&2; exit 1; fi
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --out-file) printf '{{"rmsd": [0.0, 1.0], "rmsf": [0.5]}}' > "$2"; shift;;
+    --outfile) printf 'xtc' > "$2"; shift;;
+  esac
+  shift
+done
+"#,
+                calls = dir.join("calls").display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&uv, fs::Permissions::from_mode(0o755)).unwrap();
+        (uv, script_dir)
+    }
+
+    fn calls(dir: &Path) -> Vec<String> {
+        fs::read_to_string(dir.join("calls"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// A folder whose tables MmcifAtoms::for_dir takes, or (tables false)
+    /// the same pdbs alone
+    fn script_folder(tables: bool) -> tempfile::TempDir {
+        let dir = table_folder(
+            &blank_pdb(true, "GLY SER"),
+            &per_atom("", "", ""),
+            None,
+            |r| r,
+        );
+        if !tables {
+            for f in ["full.atoms.tsv", "minimal.atoms.tsv"] {
+                fs::remove_file(dir.path().join(f)).unwrap();
+            }
+        }
+        dir
+    }
+
+    fn rmsd_in(dir: &Path, mode: &str) -> Result<RmsdRmsf> {
+        let (uv, sp) = fake_script_uv(dir, mode);
+        get_rmsd_rmsf(
+            &dir.join("full.pdb"),
+            &dir.join("minimal.pdb"),
+            &dir.join("minimal.xtc"),
+            dir,
+            &sp,
+            &uv,
+        )
+    }
+
+    #[test]
+    fn rmsd_reads_the_minimal_table_when_the_tables_are_taken() {
+        let dir = script_folder(true);
+        rmsd_in(dir.path(), "new").unwrap();
+        let c = calls(dir.path());
+        assert_eq!(c.len(), 1, "{c:?}");
+        assert!(
+            c[0].contains("--atoms") && c[0].contains("minimal.atoms.tsv"),
+            "{c:?}"
+        );
+        assert!(
+            !c[0].contains("--structure") && !c[0].contains(".pdb"),
+            "{c:?}"
+        );
+        assert!(c[0].contains("minimal.xtc"));
+    }
+
+    #[test]
+    fn rmsd_reads_the_pdb_without_tables() {
+        let dir = script_folder(false);
+        rmsd_in(dir.path(), "new").unwrap();
+        let c = calls(dir.path());
+        assert_eq!(c.len(), 1);
+        assert!(c[0].contains("--structure") && c[0].contains("minimal.pdb"));
+        assert!(!c[0].contains("--atoms"));
+    }
+
+    #[test]
+    fn an_older_rmsd_script_is_run_again_with_the_pdb() {
+        let dir = script_folder(true);
+        let vals = rmsd_in(dir.path(), "old").unwrap();
+        let c = calls(dir.path());
+        assert_eq!(c.len(), 2, "{c:?}");
+        assert!(c[0].contains("--atoms"));
+        assert!(c[1].contains("--structure") && c[1].contains("minimal.pdb"));
+        assert!(!c[1].contains("--atoms"));
+        assert_eq!(vals.rmsf.len(), 1);
+    }
+
+    #[test]
+    fn a_real_rmsd_failure_is_not_retried() {
+        // the ceiling's refusal (exit 1) is the answer, not an old script
+        let dir = script_folder(true);
+        let err = rmsd_in(dir.path(), "fail").unwrap_err().to_string();
+        assert!(err.contains("greater than 500"), "{err}");
+        assert_eq!(calls(dir.path()).len(), 1);
+        assert!(!dir.path().join("rmsd_rmsf.json").exists());
+    }
+
+    fn sample_in(dir: &Path, mode: &str) -> Result<()> {
+        let (uv, sp) = fake_script_uv(dir, mode);
+        sample_trajectory(
+            &dir.join("minimal.xtc"),
+            &dir.join("minimal.pdb"),
+            &dir.join("sampled.xtc"),
+            &sp,
+            &uv,
+        )
+    }
+
+    #[test]
+    fn sampling_passes_no_structure() {
+        let dir = script_folder(false);
+        sample_in(dir.path(), "new").unwrap();
+        let c = calls(dir.path());
+        assert_eq!(c.len(), 1);
+        assert!(
+            !c[0].contains("--structure") && !c[0].contains(".pdb"),
+            "{c:?}"
+        );
+        assert!(dir.path().join("sampled.xtc").is_file());
+    }
+
+    #[test]
+    fn an_older_sampler_gets_the_pdb() {
+        let dir = script_folder(false);
+        sample_in(dir.path(), "old").unwrap();
+        let c = calls(dir.path());
+        assert_eq!(c.len(), 2, "{c:?}");
+        assert!(c[1].contains("--structure") && c[1].contains("minimal.pdb"));
+    }
+
+    #[test]
+    fn a_real_sampling_failure_is_not_retried() {
+        let dir = script_folder(false);
+        assert!(sample_in(dir.path(), "fail").is_err());
+        assert_eq!(calls(dir.path()).len(), 1);
+    }
+
+    #[test]
+    fn coarse_grained_counts_protein_atoms_against_residues() {
+        use crate::atoms::read_pdb;
+        let atom = |i: usize,
+                    name: &str,
+                    res: &str,
+                    chain: &str,
+                    num: i32,
+                    icode: &str| {
+            format!(
+                "ATOM  {i:>5} {name:<4} {res:>3} {chain}{num:>4}{icode:1}   {:>8.3}{:>8.3}{:>8.3}  1.00  0.00           C\n",
+                i as f64, 0.0, 0.0
+            )
+        };
+        let s = |lines: &[String]| read_pdb(&lines.concat()).unwrap();
+        // all-atom: 3 atoms per residue
+        let aa: Vec<_> = (1..=2)
+            .flat_map(|r| ["N", "CA", "C"].map(|n| (n, r)))
+            .enumerate()
+            .map(|(i, (n, r))| atom(i + 1, n, "ALA", "A", r, ""))
+            .collect();
+        assert!(!coarse_grained(&s(&aa)));
+        // one bead per residue
+        let cg: Vec<_> = (1..=3)
+            .map(|r| atom(r as usize, "CA", "GLY", "A", r, ""))
+            .collect();
+        assert!(coarse_grained(&s(&cg)));
+        // no protein at all counts, as on the pdb
+        assert!(coarse_grained(&s(&[atom(1, "NA", "NA", "A", 1, "")])));
+        // insertion codes and chains make residues of their own
+        let ic = vec![
+            atom(1, "CA", "ALA", "A", 1, ""),
+            atom(2, "CA", "ALA", "A", 1, "A"),
+            atom(3, "CA", "ALA", "B", 1, ""),
+        ];
+        assert!(coarse_grained(&s(&ic)));
+        // a non-standard residue is not protein, by pdbrust's own list
+        let ns = vec![
+            atom(1, "CA", "ALA", "A", 1, ""),
+            atom(2, "C1", "LIG", "A", 2, ""),
+            atom(3, "C2", "LIG", "A", 2, ""),
+        ];
+        assert!(coarse_grained(&s(&ns)));
+    }
+
+    #[test]
+    fn the_coarse_grained_check_agrees_with_or_without_tables() {
+        for tables in [true, false] {
+            let dir = script_folder(tables);
+            let d = dir.path();
+            assert!(
+                !check_coarse_grained(&d.join("full.pdb"), &d.join("minimal.pdb"))
+                    .unwrap()
+            );
+        }
     }
 
     #[test]

@@ -11,6 +11,28 @@ Bump the version in `mdr-process/Cargo.toml` in the same PR as the change:
   database or iRODS, or in its command line;
 - **patch** (0.2.0 -> 0.2.1) for everything else.
 
+## 0.55.1 (unreleased)
+
+- **The coarse-grained check, RMSD/RMSF and the sampled trajectory no
+  longer read the PDB** when they need not (#141 part 3, first item):
+  - `check_coarse_grained` counts protein atoms against residues in
+    minimal.atoms.tsv when `MmcifAtoms::for_dir` takes the tables (pdbrust's
+    own amino-acid list, so the same rule), else in minimal.pdb.
+  - `get_rmsd_rmsf.py` gets `--atoms minimal.atoms.tsv` when the tables are
+    taken, else `--structure minimal.pdb`.
+  - `sample_trajectory.py` gets no structure: the xtc holds every
+    coordinate the sample is made of.
+  - With a simulation-processing from before
+    https://github.com/MD-Repo/simulation-processing/pull/93, a script that
+    exits 2 (argparse's usage error) is run again the old way, with a
+    warning; any other failure is the script's own and is not retried.
+  - `output_checks` needed no change: a test now pins that a folder without
+    full.pdb and minimal.pdb runs every check and passes.
+
+  Outputs unchanged: rmsd_rmsf.json and sampled.xtc byte-identical on 338
+  real simulations, the coarse-grained verdict the same on 330, and a
+  coarse-grained CA model (MDR00105236, 50 replicates) run end to end.
+
 ## 0.55.0 (unreleased)
 
 - **A trajectory whose frames all record one time is taken as having no
