@@ -11,6 +11,19 @@ Bump the version in `mdr-process/Cargo.toml` in the same PR as the change:
   database or iRODS, or in its command line;
 - **patch** (0.2.0 -> 0.2.1) for everything else.
 
+## 0.55.0 (unreleased)
+
+- **A trajectory whose frames all record one time is taken as having no
+  time axis** (`get_duration`), so a declared `sampling_frequency_ps` sets
+  its spacing. Before, it was refused with "no pair of them advances in
+  time", even when the spacing was declared: MISATO's 16,149 xtcs record
+  0 ps in all 100 frames, and the GROMACS branch reports no time-axis
+  marker, so they came as "unknown" and reached the measurement. Without a
+  declaration the error now says the frames share one time and asks for
+  `sampling_frequency_ps`. Frames that only run backwards are still
+  refused. MDR00006508 with `sampling_frequency_ps = 80` processes:
+  7.92 ns, 0.08 ns per frame.
+
 ## 0.54.0 (unreleased)
 
 - **When the atom tables agree with the PDBs, the coordinates are the
