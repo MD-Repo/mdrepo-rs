@@ -1693,6 +1693,37 @@ mod tests {
         vec![(Level::Warn, "minimal.pdb".into())]
     }
 
+    // --- without the pdbs (mdrepo-rs#141 part 3) ---------------------------
+    #[test]
+    fn a_folder_without_pdbs_is_checked_from_the_rest() {
+        let d = tempfile::tempdir().unwrap();
+        let d = full_set(d.path(), CUBE, C50);
+        let with = run(&d, None);
+        for f in ["full.pdb", "minimal.pdb"] {
+            fs::remove_file(d.join(f)).unwrap();
+        }
+        let without = run(&d, None);
+        let fails: Vec<_> = without.iter().filter(|x| x.level == Level::Fail).collect();
+        assert!(fails.is_empty(), "{fails:?}");
+        // the solute and solvent checks read the psf pair instead
+        assert_eq!(
+            levels(&without, None),
+            vec![(Level::Warn, "minimal.psf".into())]
+        );
+        assert_eq!(levels(&with, None), toy_set_warns());
+        // every check that ran with the pdbs still runs (the box check
+        // still compares the trajectories' boxes)
+        let checks = |f: &[Finding]| -> std::collections::BTreeSet<String> {
+            f.iter().map(|x| x.check.to_string()).collect()
+        };
+        let mut lost: Vec<_> = checks(&with)
+            .difference(&checks(&without))
+            .cloned()
+            .collect();
+        lost.sort();
+        assert!(lost.is_empty(), "{lost:?}");
+    }
+
     // --- box geometry ------------------------------------------------------
     #[test]
     fn read_pdb_names_a_bad_coordinate() -> Result<()> {
