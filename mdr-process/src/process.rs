@@ -3866,8 +3866,31 @@ pub fn get_duration(
             // The second element is measure_trajectory's own sampling figure,
             // rounded to 3 dp in ns. Too coarse for a floor whose whole range
             // of interest is 1 to 10 ps, so the spacing is recomputed below.
-            let (measured_ps, _measured_ns, num_frames) =
-                measure_trajectory(&traj.full_xtc, integration_timestep_fs)?;
+            // A trajectory whose frames all record one time carries no time
+            // axis either, whatever the source report said: MISATO's 16,149
+            // xtcs record 0 ps in every frame (2026-12-16), and the
+            // GROMACS branch reports no marker, so they arrived as unknown
+            // and were refused below as having no spacing to measure. Now
+            // they take the declared path. Times that only run backwards are
+            // not this, and are still refused.
+            let times = frame_times(&traj.full_xtc)?;
+            let one_time = one_frame_time(&times);
+            let time_axis = if one_time.is_some() {
+                Some(false)
+            } else {
+                traj.source_has_time_axis
+            };
+            let (measured_ps, num_frames) = match one_time {
+                Some(_) => (0., times.len() as f64),
+                None => {
+                    let (ps, _ns, n) = measure_trajectory(
+                        &times,
+                        &traj.full_xtc,
+                        integration_timestep_fs,
+                    )?;
+                    (ps, n)
+                }
+            };
 
             // What was measured is only trustworthy if the source had a time
             // axis to begin with. When it did not, conversion stamped
@@ -3881,16 +3904,24 @@ pub fn get_duration(
             // established it. Duration and sampling frequency are both derived
             // from it afterwards, so the floor has one number to check rather
             // than two.
-            let spacing_ps = match traj.source_has_time_axis {
+            let spacing_ps = match time_axis {
                 Some(false) => {
                     let declared = declared_sampling_ps.ok_or_else(|| {
+                        let why = match one_time {
+                            Some(t) => format!(
+                                "every one of the trajectory's {num_frames} \
+                                 frames records the same time ({t} ps)"
+                            ),
+                            None => "the source trajectory carries no time \
+                                     axis. Converting anyway would record \
+                                     cpptraj's default of 1 ps per frame as \
+                                     though it had been measured"
+                                .to_string(),
+                        };
                         anyhow!(
-                            "{}: the source trajectory carries no time axis \
-                             and the metadata declares no \
+                            "{}: {why}, and the metadata declares no \
                              `sampling_frequency_ps`, so the frame spacing \
-                             cannot be established. Converting anyway would \
-                             record cpptraj's default of 1 ps per frame as \
-                             though it had been measured. Add \
+                             cannot be established. Add \
                              `sampling_frequency_ps` to mdrepo-metadata.toml \
                              (the output frequency times the integration \
                              timestep) and re-run.",
@@ -3918,7 +3949,7 @@ pub fn get_duration(
             let spacing_ps = resolve_sampling_ps(
                 spacing_ps,
                 declared_sampling_ps,
-                traj.source_has_time_axis,
+                time_axis,
                 &traj.trajectory_file_name,
             )?;
 
@@ -4174,14 +4205,25 @@ fn modal_gap_ps(times: &[f64]) -> Option<f64> {
     Some(winner[winner.len() / 2])
 }
 
-/// Measure one trajectory with `molly --times`, returning
+/// The one time every frame records, when there are two or more frames and
+/// they all record the same time (MISATO: 0 ps in all 100); else None
+fn one_frame_time(times: &[f64]) -> Option<f64> {
+    match times {
+        [first, rest @ ..] if !rest.is_empty() && rest.iter().all(|t| t == first) => {
+            Some(*first)
+        }
+        _ => None,
+    }
+}
+
+/// Measure one trajectory from its frame times (`molly --times`), returning
 /// (duration_ps, sampling_frequency_ns, num_frames). Includes the 1000x
 /// inflated-timestamp correction used historically.
 fn measure_trajectory(
+    times: &[f64],
     full_xtc: &Path,
     integration_timestep_fs: f64,
 ) -> Result<(f64, f32, f64)> {
-    let times = frame_times(full_xtc)?;
     let num_frames = times.len() as f64;
 
     if num_frames <= 1. {
@@ -4194,7 +4236,7 @@ fn measure_trajectory(
     // The spacing is measured, then the span is derived from it, rather than
     // the other way round: a trajectory built by concatenating segments has no
     // single span to measure, but every segment shares one spacing.
-    let sampling_ps = modal_gap_ps(&times).ok_or_else(|| {
+    let sampling_ps = modal_gap_ps(times).ok_or_else(|| {
         anyhow!(
             "Trajectory file \"{}\" has {num_frames} frames but no pair of \
              them advances in time, so the frame spacing cannot be measured",
@@ -6698,6 +6740,128 @@ mol_id: No ligand-like residue found in minimal.pdb
     // sampling_frequency_range_is_inclusive_at_both_ends in libmdrepo is what
     // pins that -- so this is a latent hole, not a live one. When it is closed,
     // this test is the one that goes red, and its name says why.
+    #[test]
+    fn one_frame_time_needs_two_frames_that_all_agree() {
+        assert_eq!(one_frame_time(&[0.; 100]), Some(0.));
+        assert_eq!(one_frame_time(&[5., 5.]), Some(5.));
+        assert_eq!(one_frame_time(&[]), None);
+        assert_eq!(one_frame_time(&[0.]), None, "one frame is its own error");
+        assert_eq!(one_frame_time(&[0., 80., 160.]), None);
+        assert_eq!(one_frame_time(&[0., 0., 80.]), None, "some frames advance");
+        assert_eq!(
+            one_frame_time(&[10., 5., 0.]),
+            None,
+            "backwards is not this"
+        );
+    }
+
+    /// A full.xtc of `times` (one atom) in its own folder, as get_duration
+    /// sees a processed trajectory; None when the molly CLI that
+    /// frame_times runs is not installed
+    fn timed_trajectory(
+        times: &[f32],
+    ) -> Option<(tempfile::TempDir, ProcessedTrajectory)> {
+        if Command::new("molly").arg("--version").output().is_err() {
+            eprintln!("skipped: no molly on PATH");
+            return None;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let full_xtc = dir.path().join("full.xtc");
+        let mut w = molly::XTCWriter::create(&full_xtc).unwrap();
+        for (i, t) in times.iter().enumerate() {
+            w.write_frame(&molly::Frame {
+                step: i as u32,
+                time: *t,
+                boxvec: [[5., 0., 0.], [0., 5., 0.], [0., 0., 5.]]
+                    .concat()
+                    .try_into()
+                    .unwrap(),
+                precision: 1000.0,
+                positions: vec![1., 1., 1.],
+            })
+            .unwrap();
+        }
+        drop(w);
+        let traj = ProcessedTrajectory {
+            full_xtc,
+            trajectory_file_name: "1ywi.xtc".into(),
+            ..Default::default()
+        };
+        Some((dir, traj))
+    }
+
+    #[test]
+    fn frames_that_all_record_one_time_take_the_declared_spacing() {
+        // MISATO (MDR00006508): 100 frames, all at 0 ps; 80 ps declared
+        let Some((dir, traj)) = timed_trajectory(&[0.; 100]) else {
+            return;
+        };
+        let d = get_duration(
+            &[traj],
+            &dir.path().join("full.xtc"),
+            2.,
+            Some(80.),
+            dir.path(),
+        )
+        .unwrap();
+        assert_eq!(d.sampling_frequency_ns, 0.08);
+        assert_eq!(d.totaltime_ns, 7.92);
+    }
+
+    #[test]
+    fn frames_that_all_record_one_time_need_a_declared_spacing() {
+        let Some((dir, traj)) = timed_trajectory(&[0.; 100]) else {
+            return;
+        };
+        let err =
+            get_duration(&[traj], &dir.path().join("full.xtc"), 2., None, dir.path())
+                .unwrap_err()
+                .to_string();
+        assert!(
+            err.contains("every one of the trajectory's 100 frames"),
+            "{err}"
+        );
+        assert!(err.contains("same time (0 ps)"), "{err}");
+        assert!(err.contains("sampling_frequency_ps"), "{err}");
+        assert!(!dir.path().join("duration.json").exists());
+    }
+
+    #[test]
+    fn frames_that_advance_are_still_measured_not_declared() {
+        // the declaration is ignored when the frames carry a real spacing
+        let times: Vec<f32> = (0..11).map(|i| 100. * i as f32).collect();
+        let Some((dir, traj)) = timed_trajectory(&times) else {
+            return;
+        };
+        let d = get_duration(
+            &[traj],
+            &dir.path().join("full.xtc"),
+            2.,
+            Some(80.),
+            dir.path(),
+        )
+        .unwrap();
+        assert_eq!(d.sampling_frequency_ns, 0.1);
+        assert_eq!(d.totaltime_ns, 1.0);
+    }
+
+    #[test]
+    fn frames_that_only_run_backwards_are_still_refused() {
+        let Some((dir, traj)) = timed_trajectory(&[30., 20., 10.]) else {
+            return;
+        };
+        let err = get_duration(
+            &[traj],
+            &dir.path().join("full.xtc"),
+            2.,
+            Some(80.),
+            dir.path(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("no pair of them advances in time"), "{err}");
+    }
+
     #[test]
     fn resolve_sampling_ps_does_not_recheck_its_own_return_value() {
         let got = resolve_sampling_ps(1.0, Some(0.995), Some(true), "t.xtc").unwrap();
