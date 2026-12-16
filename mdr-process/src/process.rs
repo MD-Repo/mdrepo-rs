@@ -1863,11 +1863,52 @@ pub fn ligand_residues_min_or_full(
 /// ranks them
 const BOND_SOURCE_EXTS: &[&str] = &["tpr", "psf", "prmtop", "parm7", "top"];
 
+/// Where `extract_bonds.py` takes the atoms it finds bonds for
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum BondAtoms<'a> {
+    /// full.pdb (`--pdb`)
+    Pdb(&'a Path),
+    /// full.atoms.tsv and frame 1 of full.xtc (`--atoms`, `--xtc`;
+    /// simulation-processing#88)
+    Tables { atoms: &'a Path, xtc: &'a Path },
+}
+
+/// `uv`'s arguments to run `extract_bonds.py` on `atoms`, writing `out`
+/// and `summary`, with the upload's bond `sources`
+fn extract_bonds_args(
+    script: &Path,
+    atoms: BondAtoms,
+    out: &Path,
+    summary: &Path,
+    sources: &[PathBuf],
+) -> Vec<String> {
+    let s = |p: &Path| p.to_string_lossy().to_string();
+    let mut args = vec!["run".to_string(), s(script)];
+    match atoms {
+        BondAtoms::Pdb(pdb) => args.extend(["--pdb".to_string(), s(pdb)]),
+        BondAtoms::Tables { atoms, xtc } => {
+            args.extend(["--atoms".to_string(), s(atoms), "--xtc".to_string(), s(xtc)])
+        }
+    }
+    args.extend([
+        "--out".to_string(),
+        s(out),
+        "--summary".to_string(),
+        s(summary),
+        "--topology".to_string(),
+    ]);
+    args.extend(sources.iter().map(|p| s(p)));
+    args
+}
+
 /// Write `full.psf` and `minimal.psf` in `trajectory_dir`: bonds from
 /// simulation-processing `extract_bonds.py` (the upload's best topology
-/// mapped onto full.pdb, or a distance guess), the file from
-/// `psf_writer`: its atoms from the topology's atom tables when
-/// `MmcifAtoms::for_dir` takes them (mdrepo-rs#141), else from the pdbs.
+/// mapped onto the atoms, or a distance guess), the file from
+/// `psf_writer`. The atoms of both come from the topology's atom tables
+/// when `MmcifAtoms::for_dir` takes them (mdrepo-rs#141), else from the
+/// pdbs. An `extract_bonds.py` that refuses the tables (one from before
+/// simulation-processing#88) is run again on full.pdb: the same atoms in
+/// the same order, since the tables agree with it.
 /// Returns the two paths and any warnings for the submitter.
 fn standard_psfs(
     input_dir: &Path,
@@ -1894,41 +1935,6 @@ fn standard_psfs(
         .collect();
     sources.sort();
 
-    let bonds_tsv = trajectory_dir.join("bonds.tsv");
-    let bonds_json = trajectory_dir.join("bonds.json");
-    let mut cmd = Command::new(uv);
-    cmd.current_dir(script_dir).args([
-        "run".to_string(),
-        script.to_string_lossy().to_string(),
-        "--pdb".into(),
-        full_pdb.to_string_lossy().to_string(),
-        "--out".into(),
-        bonds_tsv.to_string_lossy().to_string(),
-        "--summary".into(),
-        bonds_json.to_string_lossy().to_string(),
-        "--topology".into(),
-    ]);
-    cmd.args(&sources);
-    debug!("Running {cmd:?}");
-    let out = cmd.output()?;
-    if !out.status.success() {
-        bail!(
-            "extract_bonds.py failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-
-    let summary: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(&bonds_json)?)?;
-    let source = summary["source"].as_str().unwrap_or("unknown");
-    let title = match summary["source_file"].as_str() {
-        Some(file) => format!("Bonds from {file} ({source})"),
-        None => "Bonds guessed from full.pdb's distances".to_string(),
-    };
-    debug!("Bonds: {title}; {summary}");
-
-    let full_psf = trajectory_dir.join("full.psf");
-    let min_psf = trajectory_dir.join("minimal.psf");
     // mdrepo-rs#141: the atoms from the topology's tables when they are
     // there and agree with the pdbs, as the mmCIF pair takes them
     let tables =
@@ -1942,6 +1948,65 @@ fn standard_psfs(
             }
             _ => None,
         };
+
+    let bonds_tsv = trajectory_dir.join("bonds.tsv");
+    let bonds_json = trajectory_dir.join("bonds.json");
+    let run = |atoms: BondAtoms| -> Result<()> {
+        let mut cmd = Command::new(uv);
+        cmd.current_dir(script_dir).args(extract_bonds_args(
+            &script,
+            atoms,
+            &bonds_tsv,
+            &bonds_json,
+            &sources,
+        ));
+        debug!("Running {cmd:?}");
+        let out = cmd.output()?;
+        if !out.status.success() {
+            bail!(
+                "extract_bonds.py failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(())
+    };
+    if tables.is_some() {
+        let (atoms, xtc) = (
+            trajectory_dir.join("full.atoms.tsv"),
+            trajectory_dir.join("full.xtc"),
+        );
+        if let Err(e) = run(BondAtoms::Tables {
+            atoms: &atoms,
+            xtc: &xtc,
+        }) {
+            warn!("Bonds from full.pdb: from the atom tables, {e}");
+            run(BondAtoms::Pdb(full_pdb))?;
+        }
+    } else {
+        run(BondAtoms::Pdb(full_pdb))?;
+    }
+
+    let summary: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&bonds_json)?)?;
+    let source = summary["source"].as_str().unwrap_or("unknown");
+    let title = match summary["source_file"].as_str() {
+        Some(file) => format!("Bonds from {file} ({source})"),
+        None => format!(
+            "Bonds guessed from {}'s distances",
+            if summary["atoms_from"]
+                .as_str()
+                .is_some_and(|a| a.contains(".xtc"))
+            {
+                "full.xtc"
+            } else {
+                "full.pdb"
+            }
+        ),
+    };
+    debug!("Bonds: {title}; {summary}");
+
+    let full_psf = trajectory_dir.join("full.psf");
+    let min_psf = trajectory_dir.join("minimal.psf");
     let (full, min) = match &tables {
         Some(atoms) => {
             debug!("Standard .psf from the atom tables");
@@ -4881,6 +4946,178 @@ mod tests {
             );
         }
         dir
+    }
+
+    // ---- extract_bonds.py's atoms (simulation-processing#88)
+
+    #[test]
+    fn extract_bonds_args_for_either_input() {
+        let p = Path::new;
+        let srcs = vec![PathBuf::from("a.psf"), PathBuf::from("b.tpr")];
+        let pdb = extract_bonds_args(
+            p("eb.py"),
+            BondAtoms::Pdb(p("full.pdb")),
+            p("b.tsv"),
+            p("b.json"),
+            &srcs,
+        );
+        assert_eq!(
+            pdb,
+            [
+                "run",
+                "eb.py",
+                "--pdb",
+                "full.pdb",
+                "--out",
+                "b.tsv",
+                "--summary",
+                "b.json",
+                "--topology",
+                "a.psf",
+                "b.tpr"
+            ]
+        );
+        let tables = extract_bonds_args(
+            p("eb.py"),
+            BondAtoms::Tables {
+                atoms: p("full.atoms.tsv"),
+                xtc: p("full.xtc"),
+            },
+            p("b.tsv"),
+            p("b.json"),
+            &[],
+        );
+        assert_eq!(
+            tables,
+            [
+                "run",
+                "eb.py",
+                "--atoms",
+                "full.atoms.tsv",
+                "--xtc",
+                "full.xtc",
+                "--out",
+                "b.tsv",
+                "--summary",
+                "b.json",
+                "--topology"
+            ]
+        );
+    }
+
+    /// A stand-in for `uv run extract_bonds.py ...` in `dir`: logs each
+    /// call's arguments to `dir/calls`, one line per call, and writes one
+    /// bond and a summary that says where the atoms came from. `old`:
+    /// refuses --atoms, as extract_bonds.py did before
+    /// simulation-processing#88. Returns (uv, script_dir).
+    fn fake_uv(dir: &Path, old: bool) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let script_dir = dir.join("sp");
+        fs::create_dir_all(&script_dir).unwrap();
+        fs::write(script_dir.join("extract_bonds.py"), "").unwrap();
+        let refuse = if old {
+            r#"case " $* " in *" --atoms "*) echo "error: unrecognized arguments: --atoms" >&2; exit 2;; esac"#
+        } else {
+            ""
+        };
+        let uv = dir.join("uv");
+        fs::write(
+            &uv,
+            format!(
+                r#"#!/bin/sh
+echo "$*" >> {calls}
+{refuse}
+from=full.pdb
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --out) out=$2; shift;;
+    --summary) sum=$2; shift;;
+    --atoms) from="full.atoms.tsv + full.xtc";;
+  esac
+  shift
+done
+printf '1\t2\n' > "$out"
+printf '{{"source": "guessed", "source_file": null, "atoms_from": "%s", "warnings": []}}' "$from" > "$sum"
+"#,
+                calls = dir.join("calls").display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&uv, fs::Permissions::from_mode(0o755)).unwrap();
+        (uv, script_dir)
+    }
+
+    /// standard_psfs in a table folder (or one without tables) with a
+    /// fake uv: the calls it made and full.psf's text
+    fn psfs_with(tables: bool, old: bool) -> (Vec<String>, String) {
+        let dir = if tables {
+            table_folder(
+                &blank_pdb(true, "GLY SER"),
+                &per_atom("", "", ""),
+                None,
+                |r| r,
+            )
+        } else {
+            let d = tempfile::tempdir().unwrap();
+            fs::write(d.path().join("full.pdb"), blank_pdb(true, "GLY SER")).unwrap();
+            fs::write(d.path().join("minimal.pdb"), blank_pdb(false, "GLY SER"))
+                .unwrap();
+            d
+        };
+        let d = dir.path();
+        let input = d.join("input");
+        fs::create_dir_all(&input).unwrap();
+        let (uv, sp) = fake_uv(d, old);
+        let ((full_psf, min_psf), notes) = standard_psfs(
+            &input,
+            &sp,
+            &uv,
+            d,
+            &d.join("full.pdb"),
+            &d.join("minimal.pdb"),
+        )
+        .unwrap();
+        assert!(notes.is_empty() && min_psf.is_file());
+        let calls = fs::read_to_string(d.join("calls"))
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        (calls, fs::read_to_string(full_psf).unwrap())
+    }
+
+    #[test]
+    fn with_tables_extract_bonds_reads_the_tables() {
+        let (calls, psf) = psfs_with(true, false);
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].contains("--atoms") && calls[0].contains("full.atoms.tsv"));
+        assert!(calls[0].contains("--xtc") && calls[0].contains("full.xtc"));
+        assert!(!calls[0].contains("--pdb"));
+        assert!(
+            psf.contains("* Bonds guessed from full.xtc's distances"),
+            "{psf}"
+        );
+        assert!(psf.contains("         1 !NBOND"));
+    }
+
+    #[test]
+    fn an_extract_bonds_that_refuses_the_tables_runs_again_on_full_pdb() {
+        let (calls, psf) = psfs_with(true, true);
+        assert_eq!(calls.len(), 2);
+        assert!(calls[0].contains("--atoms"));
+        assert!(calls[1].contains("--pdb") && !calls[1].contains("--atoms"));
+        assert!(
+            psf.contains("* Bonds guessed from full.pdb's distances"),
+            "{psf}"
+        );
+    }
+
+    #[test]
+    fn without_tables_extract_bonds_reads_full_pdb() {
+        let (calls, psf) = psfs_with(false, false);
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].contains("--pdb") && !calls[0].contains("--atoms"));
+        assert!(psf.contains("* Bonds guessed from full.pdb's distances"));
     }
 
     fn label_in(dir: &Path) -> Result<Vec<String>> {

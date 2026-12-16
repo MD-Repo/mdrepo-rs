@@ -11,6 +11,18 @@ Bump the version in `mdr-process/Cargo.toml` in the same PR as the change:
   database or iRODS, or in its command line;
 - **patch** (0.2.0 -> 0.2.1) for everything else.
 
+## 0.52.0 (unreleased)
+
+- **The psf's bonds come from the atom tables too** (#141 part 2): when
+  the tables are taken (as for the psf's atoms in 0.51.0),
+  `extract_bonds.py` reads `full.atoms.tsv` and frame 1 of `full.xtc`
+  (`--atoms`, `--xtc`; simulation-processing#88) instead of `full.pdb`.
+  An `extract_bonds.py` from before #88 refuses those flags; it is then
+  run again with `--pdb`, so the two can be deployed in either order. On
+  330 real sims the bonds are identical either way.
+  - The psf header of guessed bonds says "full.xtc's distances" when the
+    guess ran on the trajectory.
+
 ## 0.51.0 (unreleased)
 
 - **The standard `.psf` pair comes from the topology's atom tables** (#141
