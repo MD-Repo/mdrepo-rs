@@ -11,6 +11,20 @@ Bump the version in `mdr-process/Cargo.toml` in the same PR as the change:
   database or iRODS, or in its command line;
 - **patch** (0.2.0 -> 0.2.1) for everything else.
 
+## 0.54.0 (unreleased)
+
+- **When the atom tables agree with the PDBs, the coordinates are the
+  PDBs'** (`MmcifAtoms::for_dir`; Ken, 2026-12-16), as the chain IDs
+  already were. Frame 1 of an `.xtc` keeps 0.01 A steps, and the PDBs
+  often 0.001 A (minimal is written from cpptraj's fitted frame, full
+  sometimes from a finer source), so since 0.49.0 the mmCIF pair of a real
+  import was rounded by up to 0.005 A on every atom. Frame 1 is still
+  used when the PDBs cannot be read. Real uploads run end to end (AMBER
+  prmtop, NAMD psf, psf with a submitted mmCIF, GROMACS `.tpr`) now give
+  the mmCIF pair of 0.48.0, except the ions' formal charge (0.53.0).
+  The psf and the elements also take these atoms; their output does not
+  change.
+
 ## 0.53.0 (unreleased)
 
 - **The PDBs' elements and ion charges come from the atom tables** (#141
