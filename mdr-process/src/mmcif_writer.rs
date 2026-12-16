@@ -1169,10 +1169,11 @@ impl MmcifAtoms {
 
     /// The atoms for the mmCIF pair of a processed trajectory in `dir`:
     /// from the tables (`from_tables`) when they are there, can be read,
-    /// and agree with the pdbs ([`agree`]); else from the pdbs. When the
-    /// pdbs cannot be read (a coordinate too wide for its columns), the
-    /// tables alone. Returns the atoms and, when the tables were there but
-    /// not used, why.
+    /// and agree with the pdbs ([`agree`]), with the pdbs' chain IDs and
+    /// coordinates (0.001 A, where frame 1 of an .xtc has 0.01 A); else
+    /// from the pdbs. When the pdbs cannot be read (a coordinate too wide
+    /// for its columns), the tables alone, with frame 1's coordinates.
+    /// Returns the atoms and, when the tables were there but not used, why.
     pub fn for_dir(
         dir: &Path,
         full_pdb: &Path,
@@ -1208,12 +1209,21 @@ impl MmcifAtoms {
                     // (a ligand outside the chains keeping the pdb's ID),
                     // and md_chain agrees. For a simulation imported
                     // before, they are what its md_chain was read from.
+                    //
+                    // So are the coordinates (Ken, 2026-12-16): an .xtc
+                    // keeps 0.01 A steps, and the pdbs often 0.001 A
+                    // (minimal is written from cpptraj's fitted frame, full
+                    // sometimes from a finer source), so frame 1 would
+                    // round every atom by up to 0.005 A. They agree
+                    // within TABLE_PDB_TOLERANCE; frame 1 is used only
+                    // when the pdbs cannot be read.
                     let mut tables = tables;
                     for (t, p) in
                         [(&mut tables.full, &pdbs.full), (&mut tables.min, &pdbs.min)]
                     {
                         for (a, b) in t.atoms.iter_mut().zip(&p.atoms) {
                             a.chain.clone_from(&b.chain);
+                            a.xyz = b.xyz;
                         }
                     }
                     Ok((tables, None))
@@ -1857,6 +1867,62 @@ mod tests {
         let (atoms, why) = for_dir(dir.path()).unwrap();
         assert_eq!((atoms.source, why), (AtomSource::Table, None));
         assert_eq!(atoms.full.atoms.len(), 24);
+        // with no readable pdb, the coordinates are frame 1's
+        let want = atoms::read_pdb(&dimer()).unwrap().atoms[1].xyz;
+        for (got, want) in atoms.full.atoms[1].xyz.iter().zip(want) {
+            assert!((got - want).abs() < 0.006, "{got} vs {want}");
+        }
+    }
+
+    #[test]
+    fn tables_that_agree_take_the_pdbs_finer_coordinates() {
+        // An .xtc keeps 0.01 A steps; the pdb's 0.003 is kept, so the
+        // mmCIF pair is the one the pdbs give (Ken, 2026-12-16)
+        let (full, min) = (
+            lettered(&dimer_with_z(&[1, 2], "0.003")),
+            lettered(&dimer_min()),
+        );
+        let dir = processed(&full, &min, true);
+        // frame 1 says 0.000 for both
+        let frame = MmcifAtoms::from_tables(dir.path()).unwrap();
+        assert_eq!(
+            (frame.full.atoms[0].xyz[2], frame.full.atoms[1].xyz[2]),
+            (0.0, 0.0)
+        );
+
+        let (atoms, why) = for_dir(dir.path()).unwrap();
+        assert_eq!((atoms.source, why), (AtomSource::Table, None));
+        assert_eq!(
+            (atoms.full.atoms[0].xyz[2], atoms.full.atoms[1].xyz[2]),
+            (0.003, 0.003)
+        );
+
+        let input = MmcifInput {
+            entry_id: "MDR00000001".into(),
+            ..Default::default()
+        };
+        let out = |name: &str| dir.path().join(name);
+        write_mmcif_pair(&atoms, None, &out("t.full"), &out("t.min"), &input).unwrap();
+        write_mmcifs(
+            &out("full.pdb"),
+            &out("minimal.pdb"),
+            None,
+            &out("p.full"),
+            &out("p.min"),
+            &input,
+        )
+        .unwrap();
+        for (t, p) in [("t.full", "p.full"), ("t.min", "p.min")] {
+            assert_eq!(
+                fs::read_to_string(out(t)).unwrap(),
+                fs::read_to_string(out(p)).unwrap()
+            );
+        }
+        assert!(
+            fs::read_to_string(out("t.full"))
+                .unwrap()
+                .contains(" 0.003 ")
+        );
     }
 
     #[test]
