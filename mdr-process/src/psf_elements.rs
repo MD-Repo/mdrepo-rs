@@ -404,21 +404,74 @@ pub fn rewrite(
         next = i + 1;
 
         let s = &settled[i];
-        let charge = match s.formal_charge {
-            0 => "  ".to_string(),
-            q if q > 0 => format!("{q}+"),
-            q => format!("{}-", -q),
-        };
-        let mut fixed = format!("{line:<76}");
-        let rest = fixed.get(80..).unwrap_or("").to_string();
-        fixed.truncate(76);
-        fixed.push_str(&format!("{:>2}{charge:>2}", s.element));
-        fixed.push_str(&rest);
+        let fixed = with_columns(line, s.element, s.formal_charge);
         if fixed != line {
             changed += 1;
         }
         out.push_str(&fixed);
         out.push_str(eol);
+    }
+    Ok((out, changed))
+}
+
+// --------------------------------------------------
+/// An atom line with `element` in columns 77-78 and `formal_charge` in
+/// 79-80 ("2+", "1-", blank for 0); anything past column 80 kept
+pub(crate) fn with_columns(line: &str, element: &str, formal_charge: i32) -> String {
+    let charge = match formal_charge {
+        0 => "  ".to_string(),
+        q if q > 0 => format!("{q}+"),
+        q => format!("{}-", -q),
+    };
+    let mut fixed = format!("{line:<76}");
+    let rest = fixed.get(80..).unwrap_or("").to_string();
+    fixed.truncate(76);
+    fixed.push_str(&format!("{element:>2}{charge:>2}"));
+    fixed.push_str(&rest);
+    fixed
+}
+
+// --------------------------------------------------
+/// Rewrite columns 77-80 of each atom line of `pdb`, in order, from
+/// `columns`: one (element, formal charge) per ATOM/HETATM line, upper-
+/// casing the element; `None` leaves that line as it is. The number of
+/// atom lines must be `columns.len()`. Returns the new text and how many
+/// lines changed. (From the topology's atom table, mdrepo-rs#141: the
+/// same elements and ion charges as `settle`, for any engine.)
+pub fn set_columns(
+    pdb: &str,
+    columns: &[Option<(String, i32)>],
+) -> Result<(String, usize), String> {
+    let mut out = String::with_capacity(pdb.len());
+    let (mut k, mut changed) = (0, 0);
+    for chunk in pdb.split_inclusive('\n') {
+        let line = chunk.trim_end_matches(['\n', '\r']);
+        let eol = &chunk[line.len()..];
+        if !(line.starts_with("ATOM  ") || line.starts_with("HETATM")) {
+            out.push_str(chunk);
+            continue;
+        }
+        if !line.is_ascii() {
+            return Err(format!("atom line {} is not ASCII", k + 1));
+        }
+        let Some(col) = columns.get(k) else {
+            return Err(format!("more than {} atom lines", columns.len()));
+        };
+        k += 1;
+        match col {
+            Some((element, charge)) => {
+                let fixed = with_columns(line, &element.to_uppercase(), *charge);
+                if fixed != line {
+                    changed += 1;
+                }
+                out.push_str(&fixed);
+                out.push_str(eol);
+            }
+            None => out.push_str(chunk),
+        }
+    }
+    if k != columns.len() {
+        return Err(format!("{k} atom lines, not {}", columns.len()));
     }
     Ok((out, changed))
 }
@@ -724,5 +777,61 @@ mod tests {
     fn only_a_psf_is_read() {
         assert!(is_psf(Path::new("a/sys.PSF")));
         assert!(!is_psf(Path::new("a/sys.prmtop")));
+    }
+
+    // ---- set_columns (columns 77-80 from the atom tables)
+
+    const TWO: &str = "REMARK  x\nCRYST1  10.000  10.000  10.000  90.00  90.00  90.00 P 1\nATOM      1  NA  NA      1       0.000   0.000   0.000  1.00  0.00          Na\nTER\nATOM      2  CL1 LIG     2       1.000   0.000   0.000  1.00  0.00          Cl  extra\nEND\n";
+
+    fn cols(text: &str) -> Vec<String> {
+        text.lines()
+            .filter(|l| l.starts_with("ATOM"))
+            .map(|l| format!("{l:<80}")[76..80].to_string())
+            .collect()
+    }
+
+    #[test]
+    fn set_columns_writes_upper_case_elements_and_charges() {
+        let (text, n) =
+            set_columns(TWO, &[Some(("Na".into(), 1)), Some(("Cl".into(), 0))])
+                .unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(cols(&text), ["NA1+", "CL  "]);
+        // what is past column 80 is kept, and every other line as it was
+        assert!(text.contains("  0.00          CL  extra\n"), "{text}");
+        let others = |t: &str| -> Vec<String> {
+            t.lines()
+                .filter(|l| !l.starts_with("ATOM"))
+                .map(str::to_string)
+                .collect()
+        };
+        assert_eq!(others(&text), others(TWO));
+        // twice: nothing more to change
+        let again =
+            set_columns(&text, &[Some(("NA".into(), 1)), Some(("CL".into(), 0))]);
+        assert_eq!(again.unwrap(), (text, 0));
+    }
+
+    #[test]
+    fn set_columns_none_keeps_the_line_and_negative_charges() {
+        let (text, n) = set_columns(TWO, &[None, Some(("Cl".into(), -1))]).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(cols(&text), ["Na  ", "CL1-"]);
+        assert_eq!(
+            with_columns("ATOM      1  CA  CA      1", "CA", 2),
+            format!("{:<76}CA2+", "ATOM      1  CA  CA      1")
+        );
+        assert_eq!(with_columns(&format!("{:<76}", "ATOM"), "O", -2).len(), 80);
+    }
+
+    #[test]
+    fn set_columns_needs_one_column_per_atom_line() {
+        let e = set_columns(TWO, &[None]).unwrap_err();
+        assert_eq!(e, "more than 1 atom lines");
+        let e = set_columns(TWO, &[None, None, None]).unwrap_err();
+        assert_eq!(e, "2 atom lines, not 3");
+        let bad = TWO.replace("CL1 LIG", "CL1 LÍG");
+        let e = set_columns(&bad, &[None, None]).unwrap_err();
+        assert_eq!(e, "atom line 2 is not ASCII");
     }
 }

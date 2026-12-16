@@ -1297,11 +1297,16 @@ pub fn process_trajectory(args: ProcessTrajectoryArgs) -> Result<ProcessedTrajec
     let thumbnail_png = trajectory_dir.join("thumbnail.png");
     let full_xtc_size = fs::metadata(&full_xtc)?.len();
 
-    // cpptraj takes a .psf atom's element from its mass, which reads a
-    // repartitioned hydrogen as helium. Everything downstream -- the ligand
-    // inference, the sequence, the thumbnail -- reads these two files.
+    // The elements and ion charges of both pdbs: from the topology's atom
+    // tables when they agree with the pdbs (mdrepo-rs#141), for any engine.
+    // Else, from a .psf: cpptraj takes a .psf atom's element from its mass,
+    // which reads a repartitioned hydrogen as helium. Everything downstream
+    // -- the ligand inference, the sequence, the thumbnail -- reads these
+    // two files.
     let top = args.input_dir.join(args.topology_file_name);
-    let mut warnings = if psf_elements::is_psf(&top) {
+    let mut warnings = if elements_in(&trajectory_dir, &full_pdb, &min_pdb)?.is_some() {
+        vec![]
+    } else if psf_elements::is_psf(&top) {
         psf_elements::fix_psf_elements(&top, &[&full_pdb, &min_pdb])?
     } else {
         vec![]
@@ -1491,6 +1496,59 @@ fn table_chain_ids(
 /// chains by the chain rule, so a .tpr's pdb2gmx chain B stays B where gmx
 /// wrote it blank (Ken, 2026-12-15), and the mmCIF and md_chain, read from
 /// the tables, agree with the pdbs. Else `label_chains`, from the pdbs.
+/// Write the topology's elements and ion charges (columns 77-80) into
+/// full.pdb and minimal.pdb from the atom tables in `dir`, when
+/// `MmcifAtoms::for_dir` takes them (they agree with the pdbs: the same
+/// atoms in the same order). An atom the table gives no element (a virtual
+/// site, or a table whose elements could not be settled) keeps the pdb's
+/// columns. Returns the number of lines changed in each, or None when the
+/// tables were not taken and nothing was written.
+pub fn elements_in(
+    dir: &Path,
+    full_pdb: &Path,
+    min_pdb: &Path,
+) -> Result<Option<(usize, usize)>> {
+    let atoms = match mmcif_writer::MmcifAtoms::for_dir(dir, full_pdb, min_pdb) {
+        Ok((atoms, None)) if atoms.source == mmcif_writer::AtomSource::Table => atoms,
+        Ok((_, Some(why))) => {
+            debug!("Elements not from the atom tables: {why}");
+            return Ok(None);
+        }
+        _ => return Ok(None),
+    };
+    let columns = |s: &crate::atoms::Structure| -> Vec<Option<(String, i32)>> {
+        s.atoms
+            .iter()
+            .map(|a| {
+                (!a.element.is_empty())
+                    .then(|| (a.element.clone(), a.charge.unwrap_or(0)))
+            })
+            .collect()
+    };
+    // Both are worked out before either is written, so a pdb that cannot
+    // take its table's columns leaves both as they were
+    let mut fixed = vec![];
+    for (pdb, s) in [(full_pdb, &atoms.full), (min_pdb, &atoms.min)] {
+        let (text, n) =
+            psf_elements::set_columns(&fs::read_to_string(pdb)?, &columns(s))
+                .map_err(|e| anyhow!("{}: {e}", pdb.display()))?;
+        fixed.push((pdb, text, n));
+    }
+    for (pdb, text, n) in &fixed {
+        if *n > 0 {
+            let tmp = pdb.with_extension("pdb.elements");
+            fs::write(&tmp, text)?;
+            fs::rename(&tmp, pdb)?;
+        }
+        debug!(
+            "Elements of {} from the atom tables ({n} lines changed)",
+            pdb.display()
+        );
+    }
+    Ok(Some((fixed[0].2, fixed[1].2)))
+}
+
+// --------------------------------------------------
 pub fn label_chains_in(
     dir: &Path,
     full_pdb: &Path,
@@ -4946,6 +5004,130 @@ mod tests {
             );
         }
         dir
+    }
+
+    // ---- elements and ion charges from the atom tables (mdrepo-rs#141)
+
+    /// A table folder (blank_pdb(true, "GLY SER"): 12 chain atoms, then a
+    /// water) whose tables give each full atom `elements[i]` (element,
+    /// formal charge)
+    fn elem_folder(elements: &[(&str, i32)]) -> tempfile::TempDir {
+        use crate::atoms::testing::table_text;
+        let dir = table_folder(
+            &blank_pdb(true, "GLY SER"),
+            &per_atom("", "", ""),
+            None,
+            |r| r,
+        );
+        let f = crate::atoms::read_pdb(&blank_pdb(true, "GLY SER")).unwrap();
+        for (prefix, n) in [("full", 13), ("minimal", 12)] {
+            let rows: Vec<_> = f.atoms[..n]
+                .iter()
+                .enumerate()
+                .map(|(i, a)| {
+                    let (e, q) = elements[i];
+                    (
+                        a.name.as_str(),
+                        a.resname.as_str(),
+                        a.resnum,
+                        "",
+                        e,
+                        q,
+                        i + 1,
+                    )
+                })
+                .collect();
+            fs::write(
+                dir.path().join(format!("{prefix}.atoms.tsv")),
+                table_text(&rows),
+            )
+            .unwrap();
+        }
+        dir
+    }
+
+    fn pdb_cols(path: &Path) -> Vec<String> {
+        fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .filter(|l| l.starts_with("ATOM"))
+            .map(|l| format!("{l:<80}")[76..80].to_string())
+            .collect()
+    }
+
+    fn twelve_and_water() -> Vec<(&'static str, i32)> {
+        let mut v: Vec<(&str, i32)> = ["N", "C", "C"]
+            .repeat(4)
+            .into_iter()
+            .map(|e| (e, 0))
+            .collect();
+        v.push(("O", 0));
+        v
+    }
+
+    #[test]
+    fn elements_in_writes_the_tables_columns_into_both_pdbs() {
+        let mut e = twelve_and_water();
+        e[12] = ("Na", 1); // the "water" as an ion, to see a charge
+        e[1] = ("", 0); // a virtual site: no element, the pdb's columns kept
+        let dir = elem_folder(&e);
+        let d = dir.path();
+        let (full, min) = (d.join("full.pdb"), d.join("minimal.pdb"));
+        let before = fs::read_to_string(&full).unwrap();
+        assert_eq!(elements_in(d, &full, &min).unwrap(), Some((12, 11)));
+        let f = pdb_cols(&full);
+        assert_eq!(
+            (f[0].as_str(), f[1].as_str(), f[2].as_str()),
+            (" N  ", "    ", " C  ")
+        );
+        assert_eq!(f[12], "NA1+");
+        assert_eq!(
+            pdb_cols(&min)[..3],
+            [" N  ".to_string(), "    ".into(), " C  ".into()]
+        );
+        // nothing else moved
+        let left = |t: &str| -> Vec<String> {
+            t.lines()
+                .map(|l| {
+                    l.chars()
+                        .take(76)
+                        .collect::<String>()
+                        .trim_end()
+                        .to_string()
+                })
+                .collect()
+        };
+        assert_eq!(left(&fs::read_to_string(&full).unwrap()), left(&before));
+        // run again: nothing more to change
+        assert_eq!(elements_in(d, &full, &min).unwrap(), Some((0, 0)));
+    }
+
+    #[test]
+    fn elements_in_without_tables_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        fs::write(d.join("full.pdb"), blank_pdb(true, "GLY SER")).unwrap();
+        fs::write(d.join("minimal.pdb"), blank_pdb(false, "GLY SER")).unwrap();
+        let before = fs::read_to_string(d.join("full.pdb")).unwrap();
+        assert_eq!(
+            elements_in(d, &d.join("full.pdb"), &d.join("minimal.pdb")).unwrap(),
+            None
+        );
+        assert_eq!(fs::read_to_string(d.join("full.pdb")).unwrap(), before);
+    }
+
+    #[test]
+    fn elements_in_with_disagreeing_tables_writes_nothing() {
+        let dir = elem_folder(&twelve_and_water());
+        let d = dir.path();
+        // the pdb's second atom renamed: the tables no longer agree
+        let full = d.join("full.pdb");
+        let text = fs::read_to_string(&full)
+            .unwrap()
+            .replacen("CA   MET", "CB   MET", 1);
+        fs::write(&full, &text).unwrap();
+        assert_eq!(elements_in(d, &full, &d.join("minimal.pdb")).unwrap(), None);
+        assert_eq!(fs::read_to_string(&full).unwrap(), text);
     }
 
     // ---- extract_bonds.py's atoms (simulation-processing#88)
