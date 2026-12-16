@@ -11,6 +11,23 @@ Bump the version in `mdr-process/Cargo.toml` in the same PR as the change:
   database or iRODS, or in its command line;
 - **patch** (0.2.0 -> 0.2.1) for everything else.
 
+## 0.53.0 (unreleased)
+
+- **The PDBs' elements and ion charges come from the atom tables** (#141
+  part 2), for any engine, when the tables are there and agree with the
+  PDBs (`process::elements_in`, before `label_chains_in`): columns 77-80
+  of `full.pdb` and `minimal.pdb` get the table's element (upper case)
+  and formal charge. An atom with no element in the table keeps its
+  columns. Otherwise a `.psf` upload is corrected by `fix_psf_elements`,
+  as before. On 330 real sims:
+  - `.psf` (125): byte-identical to what `fix_psf_elements` writes.
+  - prmtop (100): 59 change, only ions gaining their charge (`NA1+`).
+  - `.tpr` (105): all change: ions gain their charge (`NA1+`, `CL1-`);
+    gmx's mixed-case elements become upper case (`Cl` -> `CL`, `Br` ->
+    `BR`); and MDR00004407's NBL, which gmx wrote as C, becomes N.
+  - Nothing outside columns 77-80 changes.
+  - New: `psf_elements::set_columns`.
+
 ## 0.52.0 (unreleased)
 
 - **The psf's bonds come from the atom tables too** (#141 part 2): when
