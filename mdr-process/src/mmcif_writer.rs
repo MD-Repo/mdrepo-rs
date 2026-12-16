@@ -1091,6 +1091,10 @@ pub struct MmcifAtoms {
     /// Each minimal atom's 0-based index in `full`, when the source says
     /// it (the table's full_index); else found when needed
     in_full: Option<Vec<usize>>,
+    /// Each atom's 1-based molecule (the tables' `molecule` column), full
+    /// then minimal, when the source says it: what a pdb's TER blocks
+    /// tell the psf's segment rule (`psf_writer`)
+    pub molecules: Option<(Vec<usize>, Vec<usize>)>,
 }
 
 impl MmcifAtoms {
@@ -1105,6 +1109,7 @@ impl MmcifAtoms {
             min: read(min_pdb)?,
             source: AtomSource::Pdb,
             in_full: None,
+            molecules: None,
         })
     }
 
@@ -1122,8 +1127,12 @@ impl MmcifAtoms {
                 .map_err(|e| anyhow!("{prefix}: {e}"))?;
             Ok((structure, table))
         };
-        let (mut full, _) = read("full")?;
+        let (mut full, full_table) = read("full")?;
         let (mut min, min_table) = read("minimal")?;
+        let molecule = |t: &atoms::Table| -> Vec<usize> {
+            t.rows.iter().map(|r| r.molecule).collect()
+        };
+        let molecules = Some((molecule(&full_table), molecule(&min_table)));
         let in_full: Vec<usize> =
             min_table.rows.iter().map(|r| r.full_index - 1).collect();
         if let Some(&bad) = in_full.iter().find(|&&f| f >= full.atoms.len()) {
@@ -1154,6 +1163,7 @@ impl MmcifAtoms {
             min,
             source: AtomSource::Table,
             in_full: Some(in_full),
+            molecules,
         })
     }
 

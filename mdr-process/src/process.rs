@@ -1866,7 +1866,9 @@ const BOND_SOURCE_EXTS: &[&str] = &["tpr", "psf", "prmtop", "parm7", "top"];
 /// Write `full.psf` and `minimal.psf` in `trajectory_dir`: bonds from
 /// simulation-processing `extract_bonds.py` (the upload's best topology
 /// mapped onto full.pdb, or a distance guess), the file from
-/// `psf_writer`. Returns the two paths and any warnings for the submitter.
+/// `psf_writer`: its atoms from the topology's atom tables when
+/// `MmcifAtoms::for_dir` takes them (mdrepo-rs#141), else from the pdbs.
+/// Returns the two paths and any warnings for the submitter.
 fn standard_psfs(
     input_dir: &Path,
     script_dir: &Path,
@@ -1927,9 +1929,30 @@ fn standard_psfs(
 
     let full_psf = trajectory_dir.join("full.psf");
     let min_psf = trajectory_dir.join("minimal.psf");
-    let (full, min) = psf_writer::write_psfs(
-        full_pdb, min_pdb, &bonds_tsv, &full_psf, &min_psf, &title,
-    )?;
+    // mdrepo-rs#141: the atoms from the topology's tables when they are
+    // there and agree with the pdbs, as the mmCIF pair takes them
+    let tables =
+        match mmcif_writer::MmcifAtoms::for_dir(trajectory_dir, full_pdb, min_pdb) {
+            Ok((atoms, None)) if atoms.source == mmcif_writer::AtomSource::Table => {
+                Some(atoms)
+            }
+            Ok((_, Some(why))) => {
+                warn!("Standard .psf from the pdbs: {why}");
+                None
+            }
+            _ => None,
+        };
+    let (full, min) = match &tables {
+        Some(atoms) => {
+            debug!("Standard .psf from the atom tables");
+            psf_writer::write_psfs_from_tables(
+                atoms, &bonds_tsv, &full_psf, &min_psf, &title,
+            )?
+        }
+        None => psf_writer::write_psfs(
+            full_pdb, min_pdb, &bonds_tsv, &full_psf, &min_psf, &title,
+        )?,
+    };
     debug!("full.psf {full:?}, minimal.psf {min:?}");
 
     // For the submitter, only what says the bonds may be wrong: the topology

@@ -11,6 +11,24 @@ Bump the version in `mdr-process/Cargo.toml` in the same PR as the change:
   database or iRODS, or in its command line;
 - **patch** (0.2.0 -> 0.2.1) for everything else.
 
+## 0.51.0 (unreleased)
+
+- **The standard `.psf` pair comes from the topology's atom tables** (#141
+  part 2), when the tables are there and agree with the PDBs, as for the
+  mmCIF (0.49.0) and the chains (0.50.0). Otherwise from the PDBs, as
+  before. The bonds file is the same (`extract_bonds.py` still maps onto
+  `full.pdb`).
+  - Atom names up to the psf's 8 characters (a PDB keeps 4), residue
+    numbers past 9,999 not wrapped, and each atom's element (so its mass)
+    from the topology, not the PDB's element column. Of 330 real sims,
+    329 give a byte-identical psf pair; in MDR00004407 the ligand atom NBL
+    (14.007 Da), which gmx's `full.pdb` calls C, is now N.
+  - Where a file has no chain ID at all, the tables' molecules stand in
+    for the PDB's TER blocks in the segment rule.
+  - A minimal atom is placed in full by the table's `full_index`, not by
+    matching names.
+  - New: `psf_writer::write_psfs_from_tables`; `MmcifAtoms::molecules`.
+
 ## 0.50.0 (unreleased)
 
 - **An import's chains come from the topology's atom tables** (#141 part

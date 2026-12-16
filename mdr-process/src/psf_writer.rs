@@ -29,8 +29,9 @@
 use anyhow::{Result, anyhow, bail};
 use std::{collections::HashMap, fs, path::Path};
 
-use crate::pdb_coords;
+use crate::mmcif_writer::MmcifAtoms;
 use crate::psf_elements::{WEIGHTS, parse_psf};
+use crate::{atoms, pdb_coords};
 
 /// Bonds longer than this (Å, no periodic image) are counted for a warning
 pub const LONG_BOND: f64 = 2.2;
@@ -74,14 +75,105 @@ pub fn write_psfs(
     if full.is_empty() {
         bail!("{} has no atoms", full_pdb.display());
     }
-    let bonds = read_bonds(&fs::read_to_string(bonds_tsv)?, full.len())?;
-
-    let mut min = min;
     let in_full =
         find_in_full(&min, &full).map_err(|e| anyhow!("{}: {e}", min_pdb.display()))?;
+    write_pair(full, min, &in_full, bonds_tsv, full_psf, min_psf, title)
+}
+
+// --------------------------------------------------
+/// Write `full_psf` and `min_psf` from the atoms the mmCIF pair is written
+/// from when they come from the topology's atom tables (mdrepo-rs#141):
+/// names, residues and elements from the tables, the chains as
+/// `MmcifAtoms::for_dir` settled them, coordinates from frame 1 of the
+/// trajectories. The tables' molecules stand in for full.pdb's TER blocks
+/// in the segment rule (`blank_segments`). Otherwise as [`write_psfs`]:
+/// the same bonds file, the same segments and residue numbers.
+pub fn write_psfs_from_tables(
+    atoms: &MmcifAtoms,
+    bonds_tsv: &Path,
+    full_psf: &Path,
+    min_psf: &Path,
+    title: &str,
+) -> Result<(PsfCounts, PsfCounts)> {
+    let Some((full_mol, min_mol)) = &atoms.molecules else {
+        bail!("the atoms did not come from the atom tables");
+    };
+    let full = from_structure(&atoms.full, full_mol)
+        .map_err(|e| anyhow!("full.atoms.tsv: {e}"))?;
+    let min = from_structure(&atoms.min, min_mol)
+        .map_err(|e| anyhow!("minimal.atoms.tsv: {e}"))?;
+    if full.is_empty() {
+        bail!("full.atoms.tsv has no atoms");
+    }
+    let in_full = atoms.min_in_full()?;
+    write_pair(full, min, &in_full, bonds_tsv, full_psf, min_psf, title)
+}
+
+// --------------------------------------------------
+/// A structure's atoms as the psf takes them, each with the segment rule
+/// applied: a chain ID is the segment; a blank one goes by its molecule
+/// (1-based, one per atom) as `read_pdb` goes by TER block
+fn from_structure(s: &atoms::Structure, molecules: &[usize]) -> Result<Vec<PdbAtom>> {
+    if molecules.len() != s.atoms.len() {
+        bail!(
+            "{} molecule numbers for {} atoms",
+            molecules.len(),
+            s.atoms.len()
+        );
+    }
+    let mut out: Vec<PdbAtom> = s
+        .atoms
+        .iter()
+        .zip(molecules)
+        .map(|(a, &m)| PdbAtom {
+            element: element_of(&a.element, &a.name),
+            name: a.name.clone(),
+            resname: a.resname.clone(),
+            resid: format!("{}{}", a.resseq, a.icode),
+            segid: if a.chain.is_empty() {
+                format!("\0{}", m.saturating_sub(1))
+            } else {
+                a.chain.clone()
+            },
+            xyz: a.xyz,
+        })
+        .collect();
+    blank_segments(&mut out);
+    Ok(out)
+}
+
+// --------------------------------------------------
+/// The part of the psf pair both sources share: each minimal atom takes
+/// the segment and residue number of its full atom (`in_full`, 0-based),
+/// the bonds are read against full and carried to minimal, and both
+/// files are written and read back
+fn write_pair(
+    full: Vec<PdbAtom>,
+    mut min: Vec<PdbAtom>,
+    in_full: &[usize],
+    bonds_tsv: &Path,
+    full_psf: &Path,
+    min_psf: &Path,
+    title: &str,
+) -> Result<(PsfCounts, PsfCounts)> {
+    if in_full.len() != min.len() {
+        bail!(
+            "{} minimal atoms placed in full, of {}",
+            in_full.len(),
+            min.len()
+        );
+    }
+    if let Some(&bad) = in_full.iter().find(|&&f| f >= full.len()) {
+        bail!(
+            "minimal atom placed at full atom {} of {}",
+            bad + 1,
+            full.len()
+        );
+    }
+    let bonds = read_bonds(&fs::read_to_string(bonds_tsv)?, full.len())?;
     // The pair names each residue alike: a minimal atom takes the segment
-    // and residue number of its full.pdb atom (minimal drops water and
-    // ions, so its own WAT/ION/HET numbering would differ)
+    // and residue number of its full atom (minimal drops water and ions,
+    // so its own WAT/ION/HET numbering would differ)
     for (m, &f) in in_full.iter().enumerate() {
         min[m].segid = full[f].segid.clone();
         min[m].resid = full[f].resid.clone();
@@ -690,5 +782,392 @@ mod tests {
         assert_eq!(block_letter(0), "A");
         assert_eq!(block_letter(25), "Z");
         assert_eq!(block_letter(26), "S27");
+    }
+
+    // ----------------------------------------------
+    // The psf from the atom tables (mdrepo-rs#141)
+
+    /// One test atom: (name, resname, resnum, icode, chain, molecule,
+    /// element, x); a TER follows it in the pdb when it ends its molecule
+    type T<'a> = (&'a str, &'a str, i32, &'a str, &'a str, usize, &'a str, f64);
+
+    /// The pdb cpptraj would write for `atoms`: names cut to 4 columns,
+    /// residue numbers wrapped at 10,000, a TER after each molecule
+    fn pdb_of(atoms: &[T]) -> String {
+        let mut s = String::new();
+        for (i, &(name, resname, resnum, icode, chain, mol, element, x)) in
+            atoms.iter().enumerate()
+        {
+            let name: String = name.chars().take(4).collect();
+            let field = if name.len() < 4 {
+                format!(" {name:<3}")
+            } else {
+                name
+            };
+            let chain = if chain.is_empty() { " " } else { chain };
+            let icode = if icode.is_empty() { " " } else { icode };
+            s += &format!(
+                "ATOM  {:5} {field} {resname:<4}{chain}{:4}{icode}   {x:8.3}{:8.3}{:8.3}  1.00  0.00          {element:>2}\n",
+                i + 1,
+                resnum % 10_000,
+                0.0,
+                0.0
+            );
+            if atoms.get(i + 1).is_none_or(|n| n.5 != mol) {
+                s += "TER\n";
+            }
+        }
+        s + "END\n"
+    }
+
+    /// atom_table.py's text for `atoms`; `full_index` 1-based per atom
+    fn table_of(atoms: &[T], full_index: &[usize]) -> String {
+        let mut s = format!(
+            "{}\n# elements: mass\n{}\n",
+            atoms::TABLE_MAGIC,
+            atoms::TABLE_COLUMNS.join("\t")
+        );
+        let mut residue = 0;
+        let mut last = None;
+        for (i, &(name, resname, resnum, icode, chain, mol, element, _)) in
+            atoms.iter().enumerate()
+        {
+            if last != Some((resnum, icode, resname)) {
+                residue += 1;
+                last = Some((resnum, icode, resname));
+            }
+            s += &format!(
+                "{}\t{}\t{name}\t{resname}\t{resnum}\t{icode}\t{residue}\t{chain}\t\t{mol}\t{element}\t0\t0\t1\n",
+                i + 1,
+                full_index[i]
+            );
+        }
+        s
+    }
+
+    /// A processed trajectory folder: full.pdb, minimal.pdb (the atoms of
+    /// `full` at 0-based `keep`), both tables and both one-frame xtcs
+    fn table_dir(full: &[T], keep: &[usize]) -> tempfile::TempDir {
+        let dir = tempdir().unwrap();
+        let min: Vec<T> = keep.iter().map(|&k| full[k]).collect();
+        let all: Vec<usize> = (1..=full.len()).collect();
+        let kept: Vec<usize> = keep.iter().map(|k| k + 1).collect();
+        for (prefix, atoms, idx) in [("full", full, &all), ("minimal", &min[..], &kept)]
+        {
+            fs::write(dir.path().join(format!("{prefix}.pdb")), pdb_of(atoms)).unwrap();
+            fs::write(
+                dir.path().join(format!("{prefix}.atoms.tsv")),
+                table_of(atoms, idx),
+            )
+            .unwrap();
+            let xyz: Vec<[f64; 3]> = atoms.iter().map(|a| [a.7, 0.0, 0.0]).collect();
+            atoms::testing::write_xtc(
+                &dir.path().join(format!("{prefix}.xtc")),
+                &xyz,
+                [[9.0, 0.0, 0.0], [0.0, 9.0, 0.0], [0.0, 0.0, 9.0]],
+            );
+        }
+        dir
+    }
+
+    /// The psf pair written both ways in `dir`: (pdbs full, pdbs min,
+    /// tables full, tables min)
+    fn both_ways(dir: &Path, bonds: &str) -> (String, String, String, String) {
+        let d = |f: &str| dir.join(f);
+        fs::write(d("bonds.tsv"), bonds).unwrap();
+        write_psfs(
+            &d("full.pdb"),
+            &d("minimal.pdb"),
+            &d("bonds.tsv"),
+            &d("a-full.psf"),
+            &d("a-min.psf"),
+            "t",
+        )
+        .unwrap();
+        let atoms = MmcifAtoms::from_tables(dir).unwrap();
+        write_psfs_from_tables(
+            &atoms,
+            &d("bonds.tsv"),
+            &d("b-full.psf"),
+            &d("b-min.psf"),
+            "t",
+        )
+        .unwrap();
+        let r = |f: &str| fs::read_to_string(d(f)).unwrap();
+        (
+            r("a-full.psf"),
+            r("a-min.psf"),
+            r("b-full.psf"),
+            r("b-min.psf"),
+        )
+    }
+
+    /// The psf's atom lines as (segment, resid, resname, name, element, mass)
+    fn atom_fields(psf: &str) -> Vec<(String, String, String, String, String, String)> {
+        let text = parse_section(psf, "!NATOM");
+        text.iter()
+            .map(|l| {
+                let w: Vec<&str> = l.split_whitespace().collect();
+                (
+                    w[1].into(),
+                    w[2].into(),
+                    w[3].into(),
+                    w[4].into(),
+                    w[5].into(),
+                    w[7].into(),
+                )
+            })
+            .collect()
+    }
+
+    /// The psf's bonds, 1-based pairs
+    fn bond_pairs(psf: &str) -> Vec<(usize, usize)> {
+        let mut lines = psf.lines().skip_while(|l| !l.contains("!NBOND"));
+        lines.next();
+        let ids: Vec<usize> = lines
+            .take_while(|l| !l.trim().is_empty())
+            .flat_map(|l| {
+                l.split_whitespace()
+                    .map(|w| w.parse().unwrap())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        ids.chunks(2).map(|p| (p[0], p[1])).collect()
+    }
+
+    fn parse_section<'a>(psf: &'a str, tag: &str) -> Vec<&'a str> {
+        let mut lines = psf.lines().skip_while(|l| !l.contains(tag));
+        let n: usize = lines
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        lines.take(n).collect()
+    }
+
+    /// Chain A (ALA, GLY), a ligand, two waters and an ion, each its own
+    /// molecule after the chain
+    fn system() -> Vec<T<'static>> {
+        vec![
+            ("N", "ALA", 1, "", "A", 1, "N", 0.0),
+            ("CA", "ALA", 1, "", "A", 1, "C", 1.45),
+            ("C", "ALA", 1, "", "A", 1, "C", 2.5),
+            ("N", "GLY", 2, "", "A", 1, "N", 3.8),
+            ("CA", "GLY", 2, "", "A", 1, "C", 5.2),
+            ("C1", "LIG", 3, "", "", 2, "C", 10.0),
+            ("N1", "LIG", 3, "", "", 2, "N", 11.4),
+            ("O1", "LIG", 3, "", "", 2, "O", 12.6),
+            ("OW", "HOH", 4, "", "", 3, "O", 20.0),
+            ("HW1", "HOH", 4, "", "", 3, "H", 20.96),
+            ("HW2", "HOH", 4, "", "", 3, "H", 19.7),
+            ("OW", "HOH", 5, "", "", 4, "O", 25.0),
+            ("HW1", "HOH", 5, "", "", 4, "H", 25.96),
+            ("HW2", "HOH", 5, "", "", 4, "H", 24.7),
+            ("NA", "NA", 6, "", "", 5, "NA", 30.0),
+        ]
+    }
+
+    const SYSTEM_BONDS: &str =
+        "1 2\n2 3\n3 4\n4 5\n6 7\n7 8\n9 10\n9 11\n12 13\n12 14\n";
+
+    #[test]
+    fn tables_that_match_the_pdbs_give_the_same_psf_pair() {
+        // minimal keeps the chain and the ligand (drops water and the ion)
+        let dir = table_dir(&system(), &[0, 1, 2, 3, 4, 5, 6, 7]);
+        let (af, am, bf, bm) = both_ways(dir.path(), SYSTEM_BONDS);
+        assert_eq!(af, bf);
+        assert_eq!(am, bm);
+        // and the segment rule did its work on both
+        let segs: Vec<String> = atom_fields(&bf).into_iter().map(|f| f.0).collect();
+        assert_eq!(
+            segs,
+            [
+                "A", "A", "A", "A", "A", "HET", "HET", "HET", "WAT", "WAT", "WAT",
+                "WAT", "WAT", "WAT", "ION"
+            ]
+        );
+        // minimal keeps the chain's 4 bonds and the ligand's 2
+        assert_eq!(
+            bond_pairs(&bm),
+            [(1, 2), (2, 3), (3, 4), (4, 5), (6, 7), (7, 8)]
+        );
+    }
+
+    #[test]
+    fn without_chain_ids_the_molecules_stand_in_for_ter_blocks() {
+        // Two ligands and a water, no chain ID anywhere: each ligand is
+        // its own lettered segment, as by TER block from the pdb
+        let atoms: Vec<T> = vec![
+            ("C1", "LIG", 1, "", "", 1, "C", 0.0),
+            ("O1", "LIG", 1, "", "", 1, "O", 1.2),
+            ("C1", "LIG", 2, "", "", 2, "C", 5.0),
+            ("O1", "LIG", 2, "", "", 2, "O", 6.2),
+            ("OW", "HOH", 3, "", "", 3, "O", 9.0),
+            ("HW1", "HOH", 3, "", "", 3, "H", 9.96),
+        ];
+        let dir = table_dir(&atoms, &[0, 1, 2, 3]);
+        let (af, am, bf, bm) = both_ways(dir.path(), "1 2\n3 4\n5 6\n");
+        assert_eq!((&af, &am), (&bf, &bm));
+        let segs: Vec<String> = atom_fields(&bf).into_iter().map(|f| f.0).collect();
+        assert_eq!(segs, ["A", "A", "B", "B", "WAT", "WAT"]);
+    }
+
+    #[test]
+    fn the_tables_keep_what_the_pdb_loses() {
+        // a residue number past 9,999 (the pdb wraps it to 5), an
+        // insertion code, a five-letter atom name (the pdb keeps four),
+        // and an element the pdb's column gets wrong (gmx wrote C for
+        // MDR00004407's NBL, 14.007 Da)
+        let atoms: Vec<T> = vec![
+            ("N", "ALA", 10005, "", "A", 1, "N", 0.0),
+            ("CA", "ALA", 10005, "", "A", 1, "C", 1.45),
+            ("N", "GLY", 52, "A", "A", 1, "N", 3.8),
+            ("CA", "GLY", 52, "A", "A", 1, "C", 5.2),
+            ("C1ABC", "LIG", 3, "", "", 2, "C", 10.0),
+            ("NBL", "LIG", 3, "", "", 2, "N", 11.4),
+        ];
+        let dir = table_dir(&atoms, &[0, 1, 2, 3, 4, 5]);
+        // the pdb says carbon for NBL
+        let pdb = fs::read_to_string(dir.path().join("full.pdb")).unwrap();
+        let pdb = pdb.replacen(
+            "  1.00  0.00           N\nTER",
+            "  1.00  0.00           C\nTER",
+            1,
+        );
+        fs::write(dir.path().join("full.pdb"), pdb).unwrap();
+        let (af, _, bf, bm) = both_ways(dir.path(), "1 2\n3 4\n5 6\n");
+        let (a, b) = (atom_fields(&af), atom_fields(&bf));
+        assert_eq!((a[0].1.as_str(), b[0].1.as_str()), ("5", "10005"));
+        assert_eq!((a[2].1.as_str(), b[2].1.as_str()), ("52A", "52A"));
+        assert_eq!((a[4].3.as_str(), b[4].3.as_str()), ("C1AB", "C1ABC"));
+        assert_eq!(
+            (
+                a[5].4.as_str(),
+                a[5].5.as_str(),
+                b[5].4.as_str(),
+                b[5].5.as_str()
+            ),
+            ("C", "12.0110", "N", "14.0070")
+        );
+        // minimal takes full's residue numbers
+        assert_eq!(atom_fields(&bm)[0].1, "10005");
+    }
+
+    #[test]
+    fn a_blank_table_element_is_guessed_from_the_name() {
+        let s = atoms::Structure {
+            atoms: vec![atoms::Atom {
+                hetatm: false,
+                name: "CA".into(),
+                resname: "ALA".into(),
+                chain: "A".into(),
+                resseq: "1".into(),
+                resnum: 1,
+                icode: String::new(),
+                xyz: [0.0; 3],
+                occupancy: 1.0,
+                bfactor: 0.0,
+                element: String::new(),
+                charge: None,
+            }],
+            cell: None,
+        };
+        let out = from_structure(&s, &[1]).unwrap();
+        assert_eq!(out[0].element, "C");
+        assert_eq!(out[0].segid, "A");
+    }
+
+    #[test]
+    fn molecule_numbers_must_cover_every_atom() {
+        let s = atoms::Structure::default();
+        let e = from_structure(&s, &[1]).unwrap_err().to_string();
+        assert!(e.contains("1 molecule numbers for 0 atoms"), "{e}");
+    }
+
+    #[test]
+    fn atoms_from_the_pdbs_are_refused() {
+        let dir = table_dir(&system(), &[0, 1, 2, 3, 4]);
+        let d = |f: &str| dir.path().join(f);
+        fs::write(d("bonds.tsv"), "").unwrap();
+        let atoms = MmcifAtoms::from_pdbs(&d("full.pdb"), &d("minimal.pdb")).unwrap();
+        let e = write_psfs_from_tables(
+            &atoms,
+            &d("bonds.tsv"),
+            &d("f.psf"),
+            &d("m.psf"),
+            "t",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("did not come from the atom tables"), "{e}");
+        assert!(!d("f.psf").exists());
+    }
+
+    #[test]
+    fn minimal_atoms_are_placed_by_the_tables_full_index() {
+        // minimal keeps the second water only: by name it would be found
+        // at the first; the table's full_index says the second
+        let dir = table_dir(&system(), &[11, 12, 13]);
+        let (_, am, _, bm) = both_ways(dir.path(), SYSTEM_BONDS);
+        let resid = |psf: &str| atom_fields(psf)[0].1.clone();
+        assert_eq!((resid(&am).as_str(), resid(&bm).as_str()), ("1", "2"));
+        // the second water's two bonds, renumbered into minimal
+        assert_eq!(bond_pairs(&bm), [(1, 2), (1, 3)]);
+    }
+
+    #[test]
+    fn a_bond_past_the_tables_atoms_is_an_error_and_nothing_is_written() {
+        let dir = table_dir(&system(), &[0, 1, 2, 3, 4]);
+        let d = |f: &str| dir.path().join(f);
+        fs::write(d("bonds.tsv"), "1 2\n15 16\n").unwrap();
+        let atoms = MmcifAtoms::from_tables(dir.path()).unwrap();
+        let e = write_psfs_from_tables(
+            &atoms,
+            &d("bonds.tsv"),
+            &d("f.psf"),
+            &d("m.psf"),
+            "t",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("is not two of 15 atoms"), "{e}");
+        assert!(!d("f.psf").exists() && !d("m.psf").exists());
+    }
+
+    #[test]
+    fn write_pair_refuses_a_placement_outside_full() {
+        let dir = tempdir().unwrap();
+        let bonds = dir.path().join("b.tsv");
+        fs::write(&bonds, "").unwrap();
+        let atom = |name: &str| PdbAtom {
+            name: name.into(),
+            resname: "ALA".into(),
+            resid: "1".into(),
+            segid: "A".into(),
+            element: "C".into(),
+            xyz: [0.0; 3],
+        };
+        let (f, m) = (dir.path().join("f.psf"), dir.path().join("m.psf"));
+        let e = write_pair(
+            vec![atom("CA")],
+            vec![atom("CA")],
+            &[1],
+            &bonds,
+            &f,
+            &m,
+            "t",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("full atom 2 of 1"), "{e}");
+        let e =
+            write_pair(vec![atom("CA")], vec![atom("CA")], &[], &bonds, &f, &m, "t")
+                .unwrap_err()
+                .to_string();
+        assert!(e.contains("0 minimal atoms placed in full, of 1"), "{e}");
+        assert!(!f.exists());
     }
 }
