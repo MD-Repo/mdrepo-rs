@@ -113,8 +113,6 @@ fn seed_sim_with_flags(
             software_id: None,
             contributor_id: None,
             unique_file_hash_string: None,
-            rmsd_values: None,
-            rmsf_values: None,
             forcefield: None,
             forcefield_comments: None,
             temperature: None,
@@ -131,10 +129,6 @@ fn seed_sim_with_flags(
             superseding_simulation_id: None,
             md_repo_ticket_id: None,
             is_agent_imported: false,
-            rmsf_chain_labels: None,
-            rmsf_residue_numbers: None,
-            rmsf_insertion_codes: None,
-            rmsf_residue_names: None,
         },
     )
     .expect("insert simulation")

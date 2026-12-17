@@ -13,23 +13,26 @@ Bump the version in `mdr-process/Cargo.toml` in the same PR as the change:
 
 ## 0.56.0 (unreleased)
 
-- **Each RMSF value is stored with its residue** (#169):
+- **RMSD and RMSF move to their own table, with each RMSF value's
+  residue** (#169):
   - `rmsd_rmsf.json` may carry `rmsf_residues` (chains, numbers,
     insertion_codes, names: four lists parallel to `rmsf`), written by the
     `get_rmsd_rmsf.py` of
     https://github.com/MD-Repo/simulation-processing/pull/95, which also
     stops thinning RMSF.
-  - The import writes them to md_simulation's new `rmsf_chain_labels`,
-    `rmsf_residue_numbers`, `rmsf_insertion_codes` and
-    `rmsf_residue_names` (md-repo-app migration 0314, which must be applied
-    first). A reprocess always writes all four, null included, so residues
-    from an earlier run never stay paired with new values.
+  - The import writes `md_simulation_rmsd_rmsf` (md-repo-app migrations
+    0314 and 0315, which must be applied first): one row per simulation
+    with `rmsd_values`, `rmsf_values`, `chain_labels`, `residue_numbers`,
+    `insertion_codes` and `residue_names`. `md_simulation` no longer has
+    `rmsd_values` or `rmsf_values`.
+  - Every import upserts the whole row, null residues included, so
+    residues from an earlier run never stay paired with new values.
   - Residues that do not line up with the values are dropped with a
-    warning, and the values are kept.
+    warning, and the values are kept. The table's CHECK refuses them too.
   - An `rmsd_rmsf.json` from before this (no `rmsf_residues`) still loads,
-    and stores null. `get_rmsd_rmsf` reuses an `rmsd_rmsf.json` already
-    in the trajectory's directory, so a backfill must not leave an old one
-    there.
+    and stores null residues. `get_rmsd_rmsf` reuses an `rmsd_rmsf.json`
+    already in the trajectory's directory, so a backfill must not leave an
+    old one there.
 
 ## 0.55.1 (unreleased)
 

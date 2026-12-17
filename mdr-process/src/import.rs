@@ -96,6 +96,7 @@ pub fn import_simulation(
         let sim_id = upsert_simulation(conn, sim, opts, software_id)?;
         let mdrepo_id = format!("MDR{sim_id:08}");
         debug!("Importing {mdrepo_id}");
+        ops::upsert_simulation_rmsd_rmsf(conn, &rmsd_rmsf_row(sim_id, sim))?;
 
         if opts.reprocess_simulation_id.is_some() {
             let n = ops::delete_processed_files_for_simulation(conn, sim_id)?;
@@ -485,8 +486,6 @@ fn upsert_simulation(
     let is_placeholder = true;
     let is_deprecated = false;
 
-    let rmsf = RmsfColumns::of(sim);
-
     if let Some(sim_id) = sim_id {
         ops::update_simulation(
             conn,
@@ -507,14 +506,6 @@ fn upsert_simulation(
                 integration_timestep_fs: Some(Some(sim.integration_timestep_fs)),
                 water_type: Some(sim.water_type.clone()),
                 water_density: Some(sim.water_density),
-                rmsd_values: Some(Some(sim.rmsd_values.clone())),
-                rmsf_values: Some(Some(sim.rmsf_values.clone())),
-                // Always written, null included: residues left from an
-                // earlier run must not stay paired with new values
-                rmsf_chain_labels: Some(rmsf.chain_labels.clone()),
-                rmsf_residue_numbers: Some(rmsf.residue_numbers.clone()),
-                rmsf_insertion_codes: Some(rmsf.insertion_codes.clone()),
-                rmsf_residue_names: Some(rmsf.residue_names.clone()),
                 forcefield: Some(sim.forcefield.clone()),
                 forcefield_comments: Some(sim.forcefield_comments.clone()),
                 num_replicates: Some(Some(sim.num_replicates as i32)),
@@ -556,8 +547,6 @@ fn upsert_simulation(
             integration_timestep_fs: Some(sim.integration_timestep_fs),
             water_type: sim.water_type.clone(),
             water_density: sim.water_density,
-            rmsd_values: Some(sim.rmsd_values.clone()),
-            rmsf_values: Some(sim.rmsf_values.clone()),
             forcefield: sim.forcefield.clone(),
             forcefield_comments: sim.forcefield_comments.clone(),
             num_replicates: Some(sim.num_replicates as i32),
@@ -574,10 +563,6 @@ fn upsert_simulation(
             superseding_simulation_id: None,
             md_repo_ticket_id: opts.ticket_id,
             is_agent_imported: sim.is_agent_imported.unwrap_or(false),
-            rmsf_chain_labels: rmsf.chain_labels,
-            rmsf_residue_numbers: rmsf.residue_numbers,
-            rmsf_insertion_codes: rmsf.insertion_codes,
-            rmsf_residue_names: rmsf.residue_names,
         },
     )?;
 
@@ -585,37 +570,33 @@ fn upsert_simulation(
 }
 
 // --------------------------------------------------
-/// The four md_simulation columns that hold each RMSF value's residue
-/// (mdrepo-rs#169). All null when the payload has no residues, or when they
-/// do not line up with `rmsf_values`: a residue list that is off by one
-/// would tie every chart point to the wrong residue.
-#[derive(Debug, Default, PartialEq)]
-struct RmsfColumns {
-    chain_labels: Option<Vec<String>>,
-    residue_numbers: Option<Vec<i32>>,
-    insertion_codes: Option<Vec<String>>,
-    residue_names: Option<Vec<String>>,
-}
-
-impl RmsfColumns {
-    fn of(sim: &ExportSimulation) -> Self {
-        match &sim.rmsf_residues {
-            Some(r) if r.fits(sim.rmsf_values.len()) => Self {
-                chain_labels: Some(r.chains.clone()),
-                residue_numbers: Some(r.numbers.clone()),
-                insertion_codes: Some(r.insertion_codes.clone()),
-                residue_names: Some(r.names.clone()),
-            },
-            Some(_) => {
-                warn!(
-                    "RMSF residues do not match the {} RMSF values; \
-                    storing no residues",
-                    sim.rmsf_values.len()
-                );
-                Self::default()
-            }
-            None => Self::default(),
+/// The simulation's md_simulation_rmsd_rmsf row (Django 0314): its RMSD,
+/// its RMSF, and each RMSF value's residue (#169). Every column is
+/// written, null included, so residues from an earlier run never stay
+/// paired with new values. Residues that do not line up with `rmsf_values`
+/// are stored as null: an off-by-one list would tie every chart point to
+/// the wrong residue, and the table's CHECK would refuse it anyway.
+fn rmsd_rmsf_row(sim_id: i64, sim: &ExportSimulation) -> SimulationRmsdRmsf {
+    let residues = match &sim.rmsf_residues {
+        Some(r) if r.fits(sim.rmsf_values.len()) => Some(r),
+        Some(_) => {
+            warn!(
+                "RMSF residues do not match the {} RMSF values; \
+                storing no residues",
+                sim.rmsf_values.len()
+            );
+            None
         }
+        None => None,
+    };
+    SimulationRmsdRmsf {
+        simulation_id: sim_id,
+        rmsd_values: sim.rmsd_values.clone(),
+        rmsf_values: sim.rmsf_values.clone(),
+        chain_labels: residues.map(|r| r.chains.clone()),
+        residue_numbers: residues.map(|r| r.numbers.clone()),
+        insertion_codes: residues.map(|r| r.insertion_codes.clone()),
+        residue_names: residues.map(|r| r.names.clone()),
     }
 }
 

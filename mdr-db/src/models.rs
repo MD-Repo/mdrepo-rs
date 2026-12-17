@@ -672,8 +672,6 @@ pub struct Simulation {
     pub creation_date: DateTime<Utc>,
     pub software_id: Option<i64>,
     pub md_repo_ticket_id: Option<i64>,
-    pub rmsd_values: Option<Vec<f64>>,
-    pub rmsf_values: Option<Vec<f64>>,
     pub is_placeholder: bool,
     pub contributor_id: Option<i64>,
     pub unique_file_hash_string: Option<String>,
@@ -695,14 +693,6 @@ pub struct Simulation {
     /// Imported or prepared by an AI agent (`mdr-process --agent-imported`);
     /// Django migration 0302.
     pub is_agent_imported: bool,
-    /// The residue of each `rmsf_values` entry, as four lists parallel to
-    /// it: chain, residue number, insertion code and residue name as the
-    /// topology states them. Null for a simulation processed before
-    /// mdrepo-rs#169 (Django migration 0314).
-    pub rmsf_chain_labels: Option<Vec<String>>,
-    pub rmsf_residue_numbers: Option<Vec<i32>>,
-    pub rmsf_insertion_codes: Option<Vec<String>>,
-    pub rmsf_residue_names: Option<Vec<String>>,
 }
 
 #[derive(Debug, Insertable, Deserialize)]
@@ -721,8 +711,6 @@ pub struct NewSimulation {
     pub software_id: Option<i64>,
     pub contributor_id: Option<i64>,
     pub unique_file_hash_string: Option<String>,
-    pub rmsd_values: Option<Vec<f64>>,
-    pub rmsf_values: Option<Vec<f64>>,
     pub forcefield: Option<String>,
     pub forcefield_comments: Option<String>,
     pub temperature: Option<i32>,
@@ -739,10 +727,6 @@ pub struct NewSimulation {
     pub superseding_simulation_id: Option<i32>,
     pub md_repo_ticket_id: Option<i64>,
     pub is_agent_imported: bool,
-    pub rmsf_chain_labels: Option<Vec<String>>,
-    pub rmsf_residue_numbers: Option<Vec<i32>>,
-    pub rmsf_insertion_codes: Option<Vec<String>>,
-    pub rmsf_residue_names: Option<Vec<String>>,
 }
 
 #[derive(Debug, AsChangeset, Default, Deserialize)]
@@ -760,8 +744,6 @@ pub struct SimulationUpdate {
     pub software_id: Option<Option<i64>>,
     pub contributor_id: Option<Option<i64>>,
     pub unique_file_hash_string: Option<Option<String>>,
-    pub rmsd_values: Option<Option<Vec<f64>>>,
-    pub rmsf_values: Option<Option<Vec<f64>>>,
     pub forcefield: Option<Option<String>>,
     pub forcefield_comments: Option<Option<String>>,
     pub temperature: Option<Option<i32>>,
@@ -778,10 +760,46 @@ pub struct SimulationUpdate {
     pub superseding_simulation_id: Option<Option<i32>>,
     pub md_repo_ticket_id: Option<Option<i64>>,
     pub is_agent_imported: Option<bool>,
-    pub rmsf_chain_labels: Option<Option<Vec<String>>>,
-    pub rmsf_residue_numbers: Option<Option<Vec<i32>>>,
-    pub rmsf_insertion_codes: Option<Option<Vec<String>>>,
-    pub rmsf_residue_names: Option<Option<Vec<String>>>,
+}
+
+// ── md_simulation_rmsd_rmsf ───────────────────────────────────────────────────
+
+/// A simulation's RMSD (one value per frame) and RMSF (one value per
+/// residue), and the residue each RMSF value was measured on: four lists
+/// parallel to `rmsf_values`, null for a simulation processed before
+/// mdrepo-rs#169. One row per simulation; Django migration 0314 moved the
+/// two arrays here from md_simulation. A CHECK requires the four lists to
+/// be all null, or all as long as `rmsf_values`.
+///
+/// The same struct is inserted and, on conflict, set: `treat_none_as_null`
+/// so a run without residues clears the earlier ones instead of leaving
+/// them paired with new values.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Queryable,
+    Selectable,
+    Identifiable,
+    Insertable,
+    AsChangeset,
+    Associations,
+    Serialize,
+    Deserialize,
+    ToSchema,
+)]
+#[diesel(table_name = md_simulation_rmsd_rmsf)]
+#[diesel(primary_key(simulation_id))]
+#[diesel(belongs_to(Simulation))]
+#[diesel(treat_none_as_null = true)]
+pub struct SimulationRmsdRmsf {
+    pub simulation_id: i64,
+    pub rmsd_values: Vec<f64>,
+    pub rmsf_values: Vec<f64>,
+    pub chain_labels: Option<Vec<String>>,
+    pub residue_numbers: Option<Vec<i32>>,
+    pub insertion_codes: Option<Vec<String>>,
+    pub residue_names: Option<Vec<String>>,
 }
 
 // ── md_simulation_pub ─────────────────────────────────────────────────────────

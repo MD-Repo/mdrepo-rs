@@ -221,8 +221,6 @@ diesel::table! {
         creation_date -> Timestamptz,
         software_id -> Nullable<Int8>,
         md_repo_ticket_id -> Nullable<Int8>,
-        rmsd_values -> Nullable<Array<Float8>>,
-        rmsf_values -> Nullable<Array<Float8>>,
         is_placeholder -> Bool,
         contributor_id -> Nullable<Int8>,
         unique_file_hash_string -> Nullable<Text>,
@@ -242,10 +240,19 @@ diesel::table! {
         irods_ticket -> Nullable<Varchar>,
         superseding_simulation_id -> Nullable<Int4>,
         is_agent_imported -> Bool,
-        rmsf_chain_labels -> Nullable<Array<Text>>,
-        rmsf_residue_numbers -> Nullable<Array<Int4>>,
-        rmsf_insertion_codes -> Nullable<Array<Text>>,
-        rmsf_residue_names -> Nullable<Array<Text>>,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    md_simulation_rmsd_rmsf (simulation_id) {
+        simulation_id -> Int8,
+        rmsd_values -> Array<Float8>,
+        rmsf_values -> Array<Float8>,
+        chain_labels -> Nullable<Array<Text>>,
+        residue_numbers -> Nullable<Array<Int4>>,
+        insertion_codes -> Nullable<Array<Text>>,
+        residue_names -> Nullable<Array<Text>>,
     }
 }
 
@@ -460,6 +467,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     md_simulation_collection,
     md_simulation_creator,
     md_simulation_pub,
+    md_simulation_rmsd_rmsf,
     md_software,
     md_solute,
     md_submission_completed_event,
