@@ -37,7 +37,7 @@ use anyhow::{Result, anyhow, bail};
 use chrono::Utc;
 use diesel::{PgConnection, connection::Connection};
 use libmdrepo::metadata;
-use log::debug;
+use log::{debug, warn};
 use mdr_db::{models::*, ops};
 use std::{
     collections::{HashMap, HashSet},
@@ -485,6 +485,8 @@ fn upsert_simulation(
     let is_placeholder = true;
     let is_deprecated = false;
 
+    let rmsf = RmsfColumns::of(sim);
+
     if let Some(sim_id) = sim_id {
         ops::update_simulation(
             conn,
@@ -507,6 +509,12 @@ fn upsert_simulation(
                 water_density: Some(sim.water_density),
                 rmsd_values: Some(Some(sim.rmsd_values.clone())),
                 rmsf_values: Some(Some(sim.rmsf_values.clone())),
+                // Always written, null included: residues left from an
+                // earlier run must not stay paired with new values
+                rmsf_chain_labels: Some(rmsf.chain_labels.clone()),
+                rmsf_residue_numbers: Some(rmsf.residue_numbers.clone()),
+                rmsf_insertion_codes: Some(rmsf.insertion_codes.clone()),
+                rmsf_residue_names: Some(rmsf.residue_names.clone()),
                 forcefield: Some(sim.forcefield.clone()),
                 forcefield_comments: Some(sim.forcefield_comments.clone()),
                 num_replicates: Some(Some(sim.num_replicates as i32)),
@@ -566,10 +574,49 @@ fn upsert_simulation(
             superseding_simulation_id: None,
             md_repo_ticket_id: opts.ticket_id,
             is_agent_imported: sim.is_agent_imported.unwrap_or(false),
+            rmsf_chain_labels: rmsf.chain_labels,
+            rmsf_residue_numbers: rmsf.residue_numbers,
+            rmsf_insertion_codes: rmsf.insertion_codes,
+            rmsf_residue_names: rmsf.residue_names,
         },
     )?;
 
     Ok(created.id)
+}
+
+// --------------------------------------------------
+/// The four md_simulation columns that hold each RMSF value's residue
+/// (mdrepo-rs#169). All null when the payload has no residues, or when they
+/// do not line up with `rmsf_values`: a residue list that is off by one
+/// would tie every chart point to the wrong residue.
+#[derive(Debug, Default, PartialEq)]
+struct RmsfColumns {
+    chain_labels: Option<Vec<String>>,
+    residue_numbers: Option<Vec<i32>>,
+    insertion_codes: Option<Vec<String>>,
+    residue_names: Option<Vec<String>>,
+}
+
+impl RmsfColumns {
+    fn of(sim: &ExportSimulation) -> Self {
+        match &sim.rmsf_residues {
+            Some(r) if r.fits(sim.rmsf_values.len()) => Self {
+                chain_labels: Some(r.chains.clone()),
+                residue_numbers: Some(r.numbers.clone()),
+                insertion_codes: Some(r.insertion_codes.clone()),
+                residue_names: Some(r.names.clone()),
+            },
+            Some(_) => {
+                warn!(
+                    "RMSF residues do not match the {} RMSF values; \
+                    storing no residues",
+                    sim.rmsf_values.len()
+                );
+                Self::default()
+            }
+            None => Self::default(),
+        }
+    }
 }
 
 // --------------------------------------------------

@@ -2300,7 +2300,22 @@ pub fn get_rmsd_rmsf(
     }
 
     let contents = fs::read_to_string(&out_file)?;
-    let vals: RmsdRmsf = serde_json::from_str(&contents)?;
+    let mut vals: RmsdRmsf = serde_json::from_str(&contents)?;
+
+    // Residues that do not line up with the values would tie chart points
+    // to the wrong residues. The RMSF itself is still good, so keep it and
+    // store no residues rather than fail the simulation.
+    if let Some(res) = &vals.rmsf_residues
+        && !res.fits(vals.rmsf.len())
+    {
+        warn!(
+            "RMSF residues in \"{}\" do not match its {} values; \
+            storing no residues",
+            out_file.display(),
+            vals.rmsf.len()
+        );
+        vals.rmsf_residues = None;
+    }
 
     Ok(vals)
 }
@@ -3068,6 +3083,7 @@ pub fn make_import_json(
         protonation_method: args.meta.protonation_method,
         rmsd_values: rmsd_rmsf.rmsd,
         rmsf_values: rmsd_rmsf.rmsf,
+        rmsf_residues: rmsd_rmsf.rmsf_residues,
         temperature_kelvin: args.meta.temperature_kelvin,
         num_replicates: args.meta.trajectory_file_names.len() as u32,
         is_agent_imported: args.agent_imported.then_some(true),
@@ -5528,6 +5544,88 @@ done
         assert_eq!(c.len(), 1);
         assert!(c[0].contains("--structure") && c[0].contains("minimal.pdb"));
         assert!(!c[0].contains("--atoms"));
+    }
+
+    /// An `rmsd_rmsf.json` already in `dir` is read, not remade: mode
+    /// "fail" would refuse any run of the script
+    fn rmsd_from_json(json: &str) -> (Result<RmsdRmsf>, Vec<String>) {
+        let dir = script_folder(true);
+        fs::write(dir.path().join("rmsd_rmsf.json"), json).unwrap();
+        let vals = rmsd_in(dir.path(), "fail");
+        (vals, calls(dir.path()))
+    }
+
+    #[test]
+    fn rmsf_residues_are_read_with_the_values() {
+        let (vals, c) = rmsd_from_json(
+            r#"{"rmsd": [0.0, 1.0], "rmsf": [0.5, 0.6],
+                "rmsf_residues": {"chains": ["A", "B"], "numbers": [3, 1],
+                "insertion_codes": ["", "A"], "names": ["ALA", "GLY"]}}"#,
+        );
+        assert!(c.is_empty(), "{c:?}");
+        let res = vals.unwrap().rmsf_residues.unwrap();
+        assert_eq!(res.chains, ["A", "B"]);
+        assert_eq!(res.numbers, [3, 1]);
+        assert_eq!(res.insertion_codes, ["", "A"]);
+        assert_eq!(res.names, ["ALA", "GLY"]);
+    }
+
+    #[test]
+    fn an_rmsd_rmsf_json_from_before_169_has_no_residues() {
+        let (vals, _) = rmsd_from_json(r#"{"rmsd": [0.0], "rmsf": [0.5]}"#);
+        let vals = vals.unwrap();
+        assert_eq!(vals.rmsf, [0.5]);
+        assert_eq!(vals.rmsf_residues, None);
+    }
+
+    #[test]
+    fn rmsf_residues_that_do_not_line_up_are_dropped() {
+        // Every list one short, then just one list one short
+        for residues in [
+            r#"{"chains": ["A"], "numbers": [1], "insertion_codes": [""],
+                "names": ["ALA"]}"#,
+            r#"{"chains": ["A", "A"], "numbers": [1, 2],
+                "insertion_codes": [""], "names": ["ALA", "GLY"]}"#,
+        ] {
+            let (vals, _) = rmsd_from_json(&format!(
+                r#"{{"rmsd": [0.0], "rmsf": [0.5, 0.6],
+                    "rmsf_residues": {residues}}}"#
+            ));
+            let vals = vals.unwrap();
+            assert_eq!(vals.rmsf, [0.5, 0.6], "values are kept");
+            assert_eq!(vals.rmsf_residues, None, "{residues}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_key_in_rmsf_residues_is_refused() {
+        let (vals, _) = rmsd_from_json(
+            r#"{"rmsd": [0.0], "rmsf": [0.5], "rmsf_residues": {"chains":
+                ["A"], "numbers": [1], "insertion_codes": [""], "names":
+                ["ALA"], "segids": ["X"]}}"#,
+        );
+        assert!(vals.unwrap_err().to_string().contains("segids"));
+    }
+
+    #[test]
+    fn rmsf_residues_fit_only_when_every_list_matches() {
+        use crate::types::RmsfResidues;
+        let r = RmsfResidues {
+            chains: vec!["A".into(); 2],
+            numbers: vec![1, 2],
+            insertion_codes: vec![String::new(); 2],
+            names: vec!["ALA".into(); 2],
+        };
+        assert!(r.fits(2));
+        assert!(!r.fits(1) && !r.fits(3));
+        assert!(RmsfResidues::default().fits(0));
+        assert!(
+            !RmsfResidues {
+                numbers: vec![1],
+                ..r
+            }
+            .fits(2)
+        );
     }
 
     #[test]

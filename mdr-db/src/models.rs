@@ -695,6 +695,14 @@ pub struct Simulation {
     /// Imported or prepared by an AI agent (`mdr-process --agent-imported`);
     /// Django migration 0302.
     pub is_agent_imported: bool,
+    /// The residue of each `rmsf_values` entry, as four lists parallel to
+    /// it: chain, residue number, insertion code and residue name as the
+    /// topology states them. Null for a simulation processed before
+    /// mdrepo-rs#169 (Django migration 0314).
+    pub rmsf_chain_labels: Option<Vec<String>>,
+    pub rmsf_residue_numbers: Option<Vec<i32>>,
+    pub rmsf_insertion_codes: Option<Vec<String>>,
+    pub rmsf_residue_names: Option<Vec<String>>,
 }
 
 #[derive(Debug, Insertable, Deserialize)]
@@ -731,6 +739,10 @@ pub struct NewSimulation {
     pub superseding_simulation_id: Option<i32>,
     pub md_repo_ticket_id: Option<i64>,
     pub is_agent_imported: bool,
+    pub rmsf_chain_labels: Option<Vec<String>>,
+    pub rmsf_residue_numbers: Option<Vec<i32>>,
+    pub rmsf_insertion_codes: Option<Vec<String>>,
+    pub rmsf_residue_names: Option<Vec<String>>,
 }
 
 #[derive(Debug, AsChangeset, Default, Deserialize)]
@@ -766,6 +778,10 @@ pub struct SimulationUpdate {
     pub superseding_simulation_id: Option<Option<i32>>,
     pub md_repo_ticket_id: Option<Option<i64>>,
     pub is_agent_imported: Option<bool>,
+    pub rmsf_chain_labels: Option<Option<Vec<String>>>,
+    pub rmsf_residue_numbers: Option<Option<Vec<i32>>>,
+    pub rmsf_insertion_codes: Option<Option<Vec<String>>>,
+    pub rmsf_residue_names: Option<Option<Vec<String>>>,
 }
 
 // ── md_simulation_pub ─────────────────────────────────────────────────────────

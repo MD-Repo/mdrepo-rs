@@ -717,6 +717,40 @@ pub struct ProcessedTarball {
 pub struct RmsdRmsf {
     pub rmsd: Vec<f64>,
     pub rmsf: Vec<f64>,
+
+    /// The residue of each `rmsf` value. Absent from an `rmsd_rmsf.json`
+    /// written before mdrepo-rs#169, whose RMSF may also be thinned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rmsf_residues: Option<RmsfResidues>,
+}
+
+// --------------------------------------------------
+/// The residue each RMSF value was measured on, as `get_rmsd_rmsf.py`
+/// writes it: four lists parallel to the values (mdrepo-rs#169). The site
+/// uses them to tie a point on the RMSF chart to a residue in the viewer.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RmsfResidues {
+    /// chainID, else segid, else empty
+    pub chains: Vec<String>,
+    /// The residue number as the topology states it
+    pub numbers: Vec<i32>,
+    pub insertion_codes: Vec<String>,
+    pub names: Vec<String>,
+}
+
+impl RmsfResidues {
+    /// One entry in every list for each of `num_values` RMSF values
+    pub fn fits(&self, num_values: usize) -> bool {
+        [
+            self.chains.len(),
+            self.numbers.len(),
+            self.insertion_codes.len(),
+            self.names.len(),
+        ]
+        .iter()
+        .all(|&n| n == num_values)
+    }
 }
 
 // --------------------------------------------------
@@ -973,6 +1007,11 @@ pub struct ExportSimulation {
     pub rmsd_values: Vec<f64>,
 
     pub rmsf_values: Vec<f64>,
+
+    /// The residue of each `rmsf_values` entry; None for RMSF computed
+    /// before mdrepo-rs#169, which then stores no residues
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rmsf_residues: Option<RmsfResidues>,
 
     pub duration: f64,
 

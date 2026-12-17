@@ -43,6 +43,11 @@
 -- Since then (2026-11-12, by hand): md-repo-app 0303
 -- (md_ligand.num_copies integer, nullable, CHECK NULL or >= 1).
 --
+-- Since then (2026-12-17, by hand): md-repo-app 0314 (md_simulation's
+-- rmsf_chain_labels text[], rmsf_residue_numbers integer[],
+-- rmsf_insertion_codes text[] and rmsf_residue_names text[], all nullable;
+-- mdrepo-rs#169).
+--
 --
 -- PostgreSQL database dump
 --
@@ -1633,7 +1638,11 @@ CREATE TABLE public.md_simulation (
     irods_ticket character varying(255),
     superseding_simulation_id integer,
     sampling_frequency_ps double precision,
-    is_agent_imported boolean DEFAULT false NOT NULL
+    is_agent_imported boolean DEFAULT false NOT NULL,
+    rmsf_chain_labels text[],
+    rmsf_residue_numbers integer[],
+    rmsf_insertion_codes text[],
+    rmsf_residue_names text[]
 );
 
 

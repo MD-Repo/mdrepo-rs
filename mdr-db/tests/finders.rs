@@ -131,6 +131,10 @@ fn seed_sim_with_flags(
             superseding_simulation_id: None,
             md_repo_ticket_id: None,
             is_agent_imported: false,
+            rmsf_chain_labels: None,
+            rmsf_residue_numbers: None,
+            rmsf_insertion_codes: None,
+            rmsf_residue_names: None,
         },
     )
     .expect("insert simulation")

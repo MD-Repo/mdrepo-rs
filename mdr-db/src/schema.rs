@@ -242,6 +242,10 @@ diesel::table! {
         irods_ticket -> Nullable<Varchar>,
         superseding_simulation_id -> Nullable<Int4>,
         is_agent_imported -> Bool,
+        rmsf_chain_labels -> Nullable<Array<Text>>,
+        rmsf_residue_numbers -> Nullable<Array<Int4>>,
+        rmsf_insertion_codes -> Nullable<Array<Text>>,
+        rmsf_residue_names -> Nullable<Array<Text>>,
     }
 }
 
