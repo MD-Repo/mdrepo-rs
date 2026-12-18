@@ -249,7 +249,8 @@ fn same_atom_name(pdb: &str, top: &str) -> bool {
 /// Residue names that tools spell differently for the same thing
 const ALIASES: [&[&str]; 2] = [
     &[
-        "HIS", "HSD", "HSE", "HSP", "HID", "HIE", "HIP", "HIS1", "HISD", "HISE", "HISH",
+        "HIS", "HSD", "HSE", "HSP", "HSC", "HID", "HIE", "HIP", "HIS1", "HISD", "HISE",
+        "HISH",
     ],
     &[
         "HOH", "WAT", "SOL", "TIP3", "TIP", "T3P", "TIP4", "T4P", "TIP5", "SPC", "H2O",
@@ -975,6 +976,8 @@ mod tests {
     #[test]
     fn residue_name_spellings_of_the_same_thing_match() {
         assert!(same_residue_name("HIS", "HSD"));
+        assert!(same_residue_name("HSC", "HSP"));
+        assert!(same_residue_name("HIS", "HSC"));
         assert!(same_residue_name("HOH", "TIP3"));
         assert!(same_residue_name("WAT", "SOL"));
         assert!(same_residue_name("TIP", "TIP3"));
