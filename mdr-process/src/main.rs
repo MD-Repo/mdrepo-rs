@@ -3,8 +3,8 @@ use clap::Parser;
 use libmdrepo::metadata::MetaCheckOptions;
 use log::info;
 use mdr_process::{
-    backfill, backfill_declared, backfill_uniprot, output_checks, process, replicates,
-    reprocess, residue_formulas, sequence, ticket,
+    backfill, backfill_declared, backfill_rmsf, backfill_uniprot, output_checks,
+    process, replicates, reprocess, residue_formulas, sequence, ticket,
     types::{Cli, Command, LogLevel},
     validate,
 };
@@ -86,6 +86,11 @@ fn run(args: Cli) -> Result<()> {
         }
         Command::BackfillDeclaredUniprot(args) => {
             backfill_declared::backfill_declared_uniprot(args)?;
+            info!("Finished");
+            Ok(())
+        }
+        Command::BackfillRmsf(args) => {
+            backfill_rmsf::backfill_rmsf(args)?;
             info!("Finished");
             Ok(())
         }

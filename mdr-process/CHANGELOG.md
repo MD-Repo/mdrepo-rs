@@ -11,7 +11,25 @@ Bump the version in `mdr-process/Cargo.toml` in the same PR as the change:
   database or iRODS, or in its command line;
 - **patch** (0.2.0 -> 0.2.1) for everything else.
 
-## 0.56.0 (unreleased)
+## 0.57.0 (unreleased)
+
+- **`backfill-rmsf`** (#169): RMSD and RMSF, with each RMSF value's
+  residue, for simulations imported before 0.56.0. For each simulation ID
+  in a file, it fetches the processed `minimal.pdb` and `minimal.xtc` from
+  iRODS `release/`, runs `get_rmsd_rmsf.py` as an import does, and writes
+  `md_simulation_rmsd_rmsf`, and nothing else.
+  - It writes only when the new values agree with the stored ones (within
+    0.01 Å): the same, or the stored RMSF is the new one thinned the old way
+    ("unthinned"). Anything else is reported as "changed" and left alone,
+    unless `--allow-changed`.
+  - `--dry-run` writes no database. `--max-bytes` skips large minimal
+    trajectories (default 4 GiB). `--keep-files` lets a later run reuse the
+    downloads and results.
+  - `--out` writes a report with one row per simulation; one simulation's
+    failure doesn't stop the run.
+- mdr-db: `ops::find_processed_file_by_type`.
+
+## 0.56.0 (2026-12-17)
 
 - **RMSD and RMSF move to their own table, with each RMSF value's
   residue** (#169):

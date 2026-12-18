@@ -125,6 +125,11 @@ pub enum Command {
     /// add those that pass to the polymers, and report those that do not
     BackfillDeclaredUniprot(BackfillDeclaredUniprotArgs),
 
+    /// Recompute RMSD and RMSF, with each RMSF value's residue, for
+    /// simulations imported before 0.56.0 (#169), from their processed
+    /// minimal.pdb and minimal.xtc; writes md_simulation_rmsd_rmsf only
+    BackfillRmsf(BackfillRmsfArgs),
+
     /// Add chemical components to the residue-formula table
     /// (mdr-process/data/residue-formulas.tsv) from the PDB's CCD; rebuild
     /// afterwards. Codes already in the table are left as they are
@@ -246,6 +251,51 @@ pub struct BackfillArgs {
     /// chains) as an import of that file would write them
     #[arg(long)]
     pub replace_chains: bool,
+}
+
+// --------------------------------------------------
+#[derive(Debug, Parser)]
+pub struct BackfillRmsfArgs {
+    /// Simulation IDs, one per line (106496 or MDR00106496); blank lines
+    /// and # comments are skipped
+    #[arg(value_name = "IDS")]
+    pub input: PathBuf,
+
+    /// Server whose database and iRODS release folder to use
+    #[arg(short, long, value_name = "SERVER")]
+    pub server: Server,
+
+    /// Recompute and compare, write the report, but write no database
+    #[arg(short, long)]
+    pub dry_run: bool,
+
+    /// The report: one row per simulation
+    #[arg(short, long, value_name = "FILE")]
+    pub out: PathBuf,
+
+    /// Where to download each simulation's files (default:
+    /// $MDREPO_WORK_DIR/backfill-rmsf)
+    #[arg(short, long, value_name = "DIR")]
+    pub work_dir: Option<PathBuf>,
+
+    /// Script directory (default: $SCRIPT_DIR)
+    #[arg(long, value_name = "DIR")]
+    pub script_dir: Option<PathBuf>,
+
+    /// Skip a simulation whose minimal trajectory is larger than this
+    #[arg(long, value_name = "BYTES",
+          default_value_t = crate::backfill_rmsf::DEFAULT_MAX_BYTES)]
+    pub max_bytes: u64,
+
+    /// Write the new values even when they do not agree with the stored
+    /// ones (by default those are reported and left alone)
+    #[arg(long)]
+    pub allow_changed: bool,
+
+    /// Keep each simulation's downloads and rmsd_rmsf.json, so a later run
+    /// over the same --work-dir reuses them
+    #[arg(long)]
+    pub keep_files: bool,
 }
 
 // --------------------------------------------------

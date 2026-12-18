@@ -2649,6 +2649,23 @@ pub fn find_processed_file_id(
         .optional()
 }
 
+/// A simulation's processed file of one type (e.g. "Minimal trajectory"),
+/// the lowest id when there are several.
+pub fn find_processed_file_by_type(
+    conn: &mut PgConnection,
+    sim_id: i64,
+    type_name: &str,
+) -> QueryResult<Option<ProcessedFile>> {
+    use crate::schema::md_processed_file::dsl::*;
+    md_processed_file
+        .filter(simulation_id.eq(sim_id))
+        .filter(file_type.eq(type_name))
+        .order(id.asc())
+        .select(ProcessedFile::as_select())
+        .first(conn)
+        .optional()
+}
+
 /// Uploaded-file id by `(simulation_id, filename)`.
 pub fn find_uploaded_file_id(
     conn: &mut PgConnection,
