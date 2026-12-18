@@ -5053,6 +5053,33 @@ pub(crate) fn python_env_builds(uv: &Path, script_dir: &Path) -> bool {
     })
 }
 
+// --------------------------------------------------
+/// An executable shell script standing in for cpptraj or uv.
+///
+/// Written by a child `sh`, not by this process: if a test thread here
+/// held the file open for writing while another thread forked, the fork
+/// would inherit that descriptor and exec'ing the script would fail with
+/// "Text file busy" (ETXTBSY), at random under parallel tests.
+#[cfg(test)]
+pub(crate) fn fake_tool(dir: &Path, name: &str, body: &str) -> PathBuf {
+    use std::io::Write;
+    let path = dir.join(name);
+    let mut child = Command::new("sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(&path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("#!/bin/sh\n{body}\n").as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+    path
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5371,7 +5398,6 @@ mod tests {
     /// refuses --atoms, as extract_bonds.py did before
     /// simulation-processing#88. Returns (uv, script_dir).
     fn fake_uv(dir: &Path, old: bool) -> (PathBuf, PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
         let script_dir = dir.join("sp");
         fs::create_dir_all(&script_dir).unwrap();
         fs::write(script_dir.join("extract_bonds.py"), "").unwrap();
@@ -5380,12 +5406,11 @@ mod tests {
         } else {
             ""
         };
-        let uv = dir.join("uv");
-        fs::write(
-            &uv,
-            format!(
-                r#"#!/bin/sh
-echo "$*" >> {calls}
+        let uv = fake_tool(
+            dir,
+            "uv",
+            &format!(
+                r#"echo "$*" >> {calls}
 {refuse}
 from=full.pdb
 while [ $# -gt 0 ]; do
@@ -5401,9 +5426,7 @@ printf '{{"source": "guessed", "source_file": null, "atoms_from": "%s", "warning
 "#,
                 calls = dir.join("calls").display()
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&uv, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         (uv, script_dir)
     }
 
@@ -5450,15 +5473,13 @@ printf '{{"source": "guessed", "source_file": null, "atoms_from": "%s", "warning
     /// each call in `calls`; `mode` "old" refuses --atoms and a missing
     /// --structure with argparse's exit 2, "fail" exits 1 (a real failure)
     fn fake_script_uv(dir: &Path, mode: &str) -> (PathBuf, PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
         let script_dir = dir.join("sp");
         fs::create_dir_all(&script_dir).unwrap();
-        let uv = dir.join("uv");
-        fs::write(
-            &uv,
-            format!(
-                r#"#!/bin/sh
-echo "$*" >> {calls}
+        let uv = fake_tool(
+            dir,
+            "uv",
+            &format!(
+                r#"echo "$*" >> {calls}
 mode={mode}
 case " $* " in *" --structure "*) structure=1;; esac
 case " $* " in *" --atoms "*) atoms=1;; esac
@@ -5476,9 +5497,7 @@ done
 "#,
                 calls = dir.join("calls").display()
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&uv, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         (uv, script_dir)
     }
 
@@ -9166,31 +9185,6 @@ mod convert_env_tests {
     // ----------------------------------------------------------------
     // 0.34.0: the conversion script's cpptraj and interpreter, in place of
     // the simproc conda env.
-
-    /// An executable shell script standing in for cpptraj or uv.
-    ///
-    /// Written by a child `sh`, not by this process: if a test thread here
-    /// held the file open for writing while another thread forked, the fork
-    /// would inherit that descriptor and exec'ing the script would fail with
-    /// "Text file busy" (ETXTBSY), at random under parallel tests.
-    fn fake_tool(dir: &Path, name: &str, body: &str) -> PathBuf {
-        use std::io::Write;
-        let path = dir.join(name);
-        let mut child = Command::new("sh")
-            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
-            .arg(&path)
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(format!("#!/bin/sh\n{body}\n").as_bytes())
-            .unwrap();
-        assert!(child.wait().unwrap().success());
-        path
-    }
 
     #[test]
     fn cpptraj_from_the_environment_variable() {
