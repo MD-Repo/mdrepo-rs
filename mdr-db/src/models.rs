@@ -3,7 +3,6 @@
 use chrono::{DateTime, Utc};
 use diesel::prelude::*;
 use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::schema::*;
@@ -11,14 +10,7 @@ use crate::schema::*;
 // ── md_collection ─────────────────────────────────────────────────────────────
 
 #[derive(
-    Debug,
-    Queryable,
-    Selectable,
-    Identifiable,
-    Associations,
-    Serialize,
-    Deserialize,
-    ToSchema,
+    Debug, Queryable, Selectable, Identifiable, Associations, Serialize, Deserialize,
 )]
 #[diesel(table_name = md_collection)]
 #[diesel(belongs_to(User))]
@@ -50,9 +42,7 @@ pub struct CollectionUpdate {
 // One row per distinct person, rather than the one row per
 // (person, simulation) that the dropped `md_contribution` held.
 
-#[derive(
-    Debug, Queryable, Selectable, Identifiable, Serialize, Deserialize, ToSchema,
-)]
+#[derive(Debug, Queryable, Selectable, Identifiable, Serialize, Deserialize)]
 #[diesel(table_name = md_creator)]
 pub struct Creator {
     pub id: i64,
@@ -74,14 +64,7 @@ pub struct NewCreator {
 // ── md_simulation_creator ─────────────────────────────────────────────────────
 
 #[derive(
-    Debug,
-    Queryable,
-    Selectable,
-    Identifiable,
-    Associations,
-    Serialize,
-    Deserialize,
-    ToSchema,
+    Debug, Queryable, Selectable, Identifiable, Associations, Serialize, Deserialize,
 )]
 #[diesel(table_name = md_simulation_creator)]
 #[diesel(primary_key(simulation_id, creator_id))]
@@ -104,14 +87,7 @@ pub struct NewSimulationCreator {
 // ── md_external_link ──────────────────────────────────────────────────────────
 
 #[derive(
-    Debug,
-    Queryable,
-    Selectable,
-    Identifiable,
-    Associations,
-    Serialize,
-    Deserialize,
-    ToSchema,
+    Debug, Queryable, Selectable, Identifiable, Associations, Serialize, Deserialize,
 )]
 #[diesel(table_name = md_external_link)]
 #[diesel(belongs_to(Simulation))]
@@ -140,9 +116,7 @@ pub struct ExternalLinkUpdate {
 
 // ── md_feature_switch ─────────────────────────────────────────────────────────
 
-#[derive(
-    Debug, Queryable, Selectable, Identifiable, Serialize, Deserialize, ToSchema,
-)]
+#[derive(Debug, Queryable, Selectable, Identifiable, Serialize, Deserialize)]
 #[diesel(table_name = md_feature_switch)]
 pub struct FeatureSwitch {
     pub id: i64,
@@ -164,14 +138,7 @@ pub struct FeatureSwitchUpdate {
 // ── md_frontend_download_instance ────────────────────────────────────────────
 
 #[derive(
-    Debug,
-    Queryable,
-    Selectable,
-    Identifiable,
-    Associations,
-    Serialize,
-    Deserialize,
-    ToSchema,
+    Debug, Queryable, Selectable, Identifiable, Associations, Serialize, Deserialize,
 )]
 #[diesel(table_name = md_frontend_download_instance)]
 #[diesel(belongs_to(Simulation))]
@@ -204,14 +171,7 @@ pub struct DownloadInstanceUpdate {
 // ── md_frontend_download_instance_processed_files ────────────────────────────
 
 #[derive(
-    Debug,
-    Queryable,
-    Selectable,
-    Identifiable,
-    Associations,
-    Serialize,
-    Deserialize,
-    ToSchema,
+    Debug, Queryable, Selectable, Identifiable, Associations, Serialize, Deserialize,
 )]
 #[diesel(table_name = md_frontend_download_instance_processed_files)]
 #[diesel(belongs_to(DownloadInstance, foreign_key = frontenddownloadinstance_id))]
@@ -239,14 +199,7 @@ pub struct DownloadProcessedFileUpdate {
 // ── md_frontend_download_instance_uploaded_files ─────────────────────────────
 
 #[derive(
-    Debug,
-    Queryable,
-    Selectable,
-    Identifiable,
-    Associations,
-    Serialize,
-    Deserialize,
-    ToSchema,
+    Debug, Queryable, Selectable, Identifiable, Associations, Serialize, Deserialize,
 )]
 #[diesel(table_name = md_frontend_download_instance_uploaded_files)]
 #[diesel(belongs_to(DownloadInstance, foreign_key = frontenddownloadinstance_id))]
@@ -274,14 +227,7 @@ pub struct DownloadUploadedFileUpdate {
 // ── md_ligand ─────────────────────────────────────────────────────────────────
 
 #[derive(
-    Debug,
-    Queryable,
-    Selectable,
-    Identifiable,
-    Associations,
-    Serialize,
-    Deserialize,
-    ToSchema,
+    Debug, Queryable, Selectable, Identifiable, Associations, Serialize, Deserialize,
 )]
 #[diesel(table_name = md_ligand)]
 #[diesel(belongs_to(Simulation))]
@@ -334,9 +280,7 @@ pub struct LigandUpdate {
 
 /// Each distinct protein, DNA or RNA sequence, once (md-repo-app 0283).
 /// Unique on (`polymer_type`, `residues_hash`).
-#[derive(
-    Debug, Queryable, Selectable, Identifiable, Serialize, Deserialize, ToSchema,
-)]
+#[derive(Debug, Queryable, Selectable, Identifiable, Serialize, Deserialize)]
 #[diesel(table_name = md_polymer)]
 pub struct Polymer {
     pub id: i64,
@@ -401,7 +345,6 @@ pub struct PolymerReference {
     Associations,
     Serialize,
     Deserialize,
-    ToSchema,
 )]
 #[diesel(table_name = md_polymer_uniprot)]
 #[diesel(belongs_to(Polymer))]
@@ -435,14 +378,7 @@ pub struct NewPolymerUniprot<'a> {
 
 /// One polymer molecule in one simulation (md-repo-app 0283)
 #[derive(
-    Debug,
-    Queryable,
-    Selectable,
-    Identifiable,
-    Associations,
-    Serialize,
-    Deserialize,
-    ToSchema,
+    Debug, Queryable, Selectable, Identifiable, Associations, Serialize, Deserialize,
 )]
 #[diesel(table_name = md_chain)]
 #[diesel(belongs_to(Simulation))]
@@ -476,9 +412,7 @@ pub struct NewChain {
 
 // ── md_pdb ────────────────────────────────────────────────────────────────────
 
-#[derive(
-    Debug, Queryable, Selectable, Identifiable, Serialize, Deserialize, ToSchema,
-)]
+#[derive(Debug, Queryable, Selectable, Identifiable, Serialize, Deserialize)]
 #[diesel(table_name = md_pdb)]
 pub struct Pdb {
     pub id: i64,
@@ -515,14 +449,7 @@ pub struct PdbUpdate {
 // ── md_processed_file ─────────────────────────────────────────────────────────
 
 #[derive(
-    Debug,
-    Queryable,
-    Selectable,
-    Identifiable,
-    Associations,
-    Serialize,
-    Deserialize,
-    ToSchema,
+    Debug, Queryable, Selectable, Identifiable, Associations, Serialize, Deserialize,
 )]
 #[diesel(table_name = md_processed_file)]
 #[diesel(belongs_to(Simulation))]
@@ -564,14 +491,7 @@ pub struct ProcessedFileUpdate {
 // ── md_replicate ──────────────────────────────────────────────────────────────
 
 #[derive(
-    Debug,
-    Queryable,
-    Selectable,
-    Identifiable,
-    Associations,
-    Serialize,
-    Deserialize,
-    ToSchema,
+    Debug, Queryable, Selectable, Identifiable, Associations, Serialize, Deserialize,
 )]
 #[diesel(table_name = md_replicate)]
 #[diesel(belongs_to(Simulation))]
@@ -597,9 +517,7 @@ pub struct ReplicateUpdate {
 
 // ── md_pub ────────────────────────────────────────────────────────────────────
 
-#[derive(
-    Debug, Queryable, Selectable, Identifiable, Serialize, Deserialize, ToSchema,
-)]
+#[derive(Debug, Queryable, Selectable, Identifiable, Serialize, Deserialize)]
 #[diesel(table_name = md_pub)]
 pub struct Pub {
     pub id: i64,
@@ -642,14 +560,7 @@ pub struct PubUpdate {
 // ── md_simulation ─────────────────────────────────────────────────────────────
 
 #[derive(
-    Debug,
-    Queryable,
-    Selectable,
-    Identifiable,
-    Associations,
-    Serialize,
-    Deserialize,
-    ToSchema,
+    Debug, Queryable, Selectable, Identifiable, Associations, Serialize, Deserialize,
 )]
 #[diesel(table_name = md_simulation)]
 #[diesel(belongs_to(Software))]
@@ -786,7 +697,6 @@ pub struct SimulationUpdate {
     Associations,
     Serialize,
     Deserialize,
-    ToSchema,
 )]
 #[diesel(table_name = md_simulation_rmsd_rmsf)]
 #[diesel(primary_key(simulation_id))]
@@ -805,14 +715,7 @@ pub struct SimulationRmsdRmsf {
 // ── md_simulation_pub ─────────────────────────────────────────────────────────
 
 #[derive(
-    Debug,
-    Queryable,
-    Selectable,
-    Identifiable,
-    Associations,
-    Serialize,
-    Deserialize,
-    ToSchema,
+    Debug, Queryable, Selectable, Identifiable, Associations, Serialize, Deserialize,
 )]
 #[diesel(table_name = md_simulation_pub)]
 #[diesel(belongs_to(Simulation))]
@@ -840,14 +743,7 @@ pub struct SimulationPubUpdate {
 // ── md_simulation_collection ──────────────────────────────────────────────────
 
 #[derive(
-    Debug,
-    Queryable,
-    Selectable,
-    Identifiable,
-    Associations,
-    Serialize,
-    Deserialize,
-    ToSchema,
+    Debug, Queryable, Selectable, Identifiable, Associations, Serialize, Deserialize,
 )]
 #[diesel(table_name = md_simulation_collection)]
 #[diesel(belongs_to(Simulation))]
@@ -874,9 +770,7 @@ pub struct SimulationCollectionUpdate {
 
 // ── md_software ───────────────────────────────────────────────────────────────
 
-#[derive(
-    Debug, Queryable, Selectable, Identifiable, Serialize, Deserialize, ToSchema,
-)]
+#[derive(Debug, Queryable, Selectable, Identifiable, Serialize, Deserialize)]
 #[diesel(table_name = md_software)]
 pub struct Software {
     pub id: i64,
@@ -901,14 +795,7 @@ pub struct SoftwareUpdate {
 // ── md_solute ────────────────────────────────────────────────────────────────
 
 #[derive(
-    Debug,
-    Queryable,
-    Selectable,
-    Identifiable,
-    Associations,
-    Serialize,
-    Deserialize,
-    ToSchema,
+    Debug, Queryable, Selectable, Identifiable, Associations, Serialize, Deserialize,
 )]
 #[diesel(table_name = md_solute)]
 #[diesel(belongs_to(Simulation))]
@@ -937,9 +824,7 @@ pub struct SoluteUpdate {
 
 // ── md_submission_completed_event ─────────────────────────────────────────────
 
-#[derive(
-    Debug, Queryable, Selectable, Identifiable, Serialize, Deserialize, ToSchema,
-)]
+#[derive(Debug, Queryable, Selectable, Identifiable, Serialize, Deserialize)]
 #[diesel(table_name = md_submission_completed_event)]
 pub struct SubmissionEvent {
     pub id: i64,
@@ -963,14 +848,7 @@ pub struct SubmissionEventUpdate {
 // ── md_ticket ─────────────────────────────────────────────────────────────────
 
 #[derive(
-    Debug,
-    Queryable,
-    Selectable,
-    Identifiable,
-    Associations,
-    Serialize,
-    Deserialize,
-    ToSchema,
+    Debug, Queryable, Selectable, Identifiable, Associations, Serialize, Deserialize,
 )]
 #[diesel(table_name = md_ticket)]
 #[diesel(belongs_to(User, foreign_key = created_by_id))] // md_ticket keeps created_by_id
@@ -1032,9 +910,7 @@ pub struct TicketUpdate {
 
 // ── md_uniprot ────────────────────────────────────────────────────────────────
 
-#[derive(
-    Debug, Queryable, Selectable, Identifiable, Serialize, Deserialize, ToSchema,
-)]
+#[derive(Debug, Queryable, Selectable, Identifiable, Serialize, Deserialize)]
 #[diesel(table_name = md_uniprot)]
 pub struct Uniprot {
     pub id: i64,
@@ -1073,14 +949,7 @@ pub struct UniprotUpdate {
 // ── md_upload_instance ────────────────────────────────────────────────────────
 
 #[derive(
-    Debug,
-    Queryable,
-    Selectable,
-    Identifiable,
-    Associations,
-    Serialize,
-    Deserialize,
-    ToSchema,
+    Debug, Queryable, Selectable, Identifiable, Associations, Serialize, Deserialize,
 )]
 #[diesel(table_name = md_upload_instance)]
 #[diesel(belongs_to(Simulation))]
@@ -1130,14 +999,7 @@ pub struct UploadInstanceUpdate {
 // ── md_upload_instance_message ────────────────────────────────────────────────
 
 #[derive(
-    Debug,
-    Queryable,
-    Selectable,
-    Identifiable,
-    Associations,
-    Serialize,
-    Deserialize,
-    ToSchema,
+    Debug, Queryable, Selectable, Identifiable, Associations, Serialize, Deserialize,
 )]
 #[diesel(table_name = md_upload_instance_message)]
 #[diesel(belongs_to(UploadInstance, foreign_key = simulation_upload_id))]
@@ -1171,14 +1033,7 @@ pub struct UploadMessageUpdate {
 // ── md_uploaded_file ──────────────────────────────────────────────────────────
 
 #[derive(
-    Debug,
-    Queryable,
-    Selectable,
-    Identifiable,
-    Associations,
-    Serialize,
-    Deserialize,
-    ToSchema,
+    Debug, Queryable, Selectable, Identifiable, Associations, Serialize, Deserialize,
 )]
 #[diesel(table_name = md_uploaded_file)]
 #[diesel(belongs_to(Simulation))]
@@ -1222,9 +1077,7 @@ pub struct UploadedFileUpdate {
 
 // ── md_user ───────────────────────────────────────────────────────────────────
 
-#[derive(
-    Debug, Queryable, Selectable, Identifiable, Serialize, Deserialize, ToSchema,
-)]
+#[derive(Debug, Queryable, Selectable, Identifiable, Serialize, Deserialize)]
 #[diesel(table_name = md_user)]
 pub struct User {
     pub id: i64,
@@ -1279,14 +1132,7 @@ pub struct UserUpdate {
 // ── socialaccount_socialaccount ────────────────────────────────────────────────
 
 #[derive(
-    Debug,
-    Queryable,
-    Selectable,
-    Identifiable,
-    Associations,
-    Serialize,
-    Deserialize,
-    ToSchema,
+    Debug, Queryable, Selectable, Identifiable, Associations, Serialize, Deserialize,
 )]
 #[diesel(table_name = socialaccount_socialaccount)]
 #[diesel(belongs_to(User))]
@@ -1324,9 +1170,7 @@ pub struct SocialAccountUpdate {
 
 // ── socialaccount_socialapp ────────────────────────────────────────────────────
 
-#[derive(
-    Debug, Queryable, Selectable, Identifiable, Serialize, Deserialize, ToSchema,
-)]
+#[derive(Debug, Queryable, Selectable, Identifiable, Serialize, Deserialize)]
 #[diesel(table_name = socialaccount_socialapp)]
 pub struct SocialApp {
     pub id: i32,
@@ -1360,14 +1204,7 @@ pub struct SocialAppUpdate {
 // ── socialaccount_socialapp_sites ──────────────────────────────────────────────
 
 #[derive(
-    Debug,
-    Queryable,
-    Selectable,
-    Identifiable,
-    Associations,
-    Serialize,
-    Deserialize,
-    ToSchema,
+    Debug, Queryable, Selectable, Identifiable, Associations, Serialize, Deserialize,
 )]
 #[diesel(table_name = socialaccount_socialapp_sites)]
 #[diesel(belongs_to(SocialApp, foreign_key = socialapp_id))]
@@ -1394,14 +1231,7 @@ pub struct SocialAppSiteUpdate {
 // ── socialaccount_socialtoken ──────────────────────────────────────────────────
 
 #[derive(
-    Debug,
-    Queryable,
-    Selectable,
-    Identifiable,
-    Associations,
-    Serialize,
-    Deserialize,
-    ToSchema,
+    Debug, Queryable, Selectable, Identifiable, Associations, Serialize, Deserialize,
 )]
 #[diesel(table_name = socialaccount_socialtoken)]
 #[diesel(belongs_to(SocialAccount, foreign_key = account_id))]
