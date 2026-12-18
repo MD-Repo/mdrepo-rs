@@ -1431,6 +1431,71 @@ fn find_uniprot_and_pdb_by_their_string_keys() {
     assert_eq!(ops::find_pdb_id_by_code(&mut c, "absent").unwrap(), None);
 }
 
+// ── processed file by type (backfill-rmsf) ────────────────────────────────────
+
+fn seed_typed_file(
+    c: &mut PgConnection,
+    sim_id: i64,
+    file_type: &str,
+    name: &str,
+) -> i64 {
+    ops::insert_processed_file(
+        c,
+        NewProcessedFile {
+            file_type: file_type.into(),
+            local_file_path: format!("MDR{sim_id:08}/processed/{name}"),
+            filename: name.into(),
+            simulation_id: sim_id,
+            file_size_bytes: Some(1234),
+            description: None,
+            md5_hash: None,
+        },
+    )
+    .expect("insert processed file")
+    .id
+}
+
+#[test]
+fn find_processed_file_by_type_finds_the_simulations_own() {
+    let mut c = conn_or_skip!();
+    let sim = seed_sim(&mut c);
+    let other = seed_sim(&mut c);
+    seed_typed_file(&mut c, other, "Minimal trajectory", "minimal.xtc");
+    seed_typed_file(&mut c, sim, "Minimal PDB structure", "minimal.pdb");
+    let xtc = seed_typed_file(&mut c, sim, "Minimal trajectory", "minimal.xtc");
+
+    let found = ops::find_processed_file_by_type(&mut c, sim, "Minimal trajectory")
+        .unwrap()
+        .expect("the minimal trajectory");
+    assert_eq!(found.id, xtc);
+    assert_eq!(found.simulation_id, sim);
+    assert_eq!(
+        found.local_file_path,
+        format!("MDR{sim:08}/processed/minimal.xtc")
+    );
+    assert_eq!(found.file_size_bytes, Some(1234));
+}
+
+#[test]
+fn find_processed_file_by_type_none_and_lowest_id() {
+    let mut c = conn_or_skip!();
+    let sim = seed_sim(&mut c);
+    assert!(
+        ops::find_processed_file_by_type(&mut c, sim, "Minimal trajectory")
+            .unwrap()
+            .is_none()
+    );
+    let first = seed_typed_file(&mut c, sim, "Minimal trajectory", "a.xtc");
+    seed_typed_file(&mut c, sim, "Minimal trajectory", "b.xtc");
+    assert_eq!(
+        ops::find_processed_file_by_type(&mut c, sim, "Minimal trajectory")
+            .unwrap()
+            .unwrap()
+            .id,
+        first
+    );
+}
+
 // ── reprocess delete-cascade ──────────────────────────────────────────────────
 
 #[test]
