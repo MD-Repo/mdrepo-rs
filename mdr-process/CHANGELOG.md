@@ -11,6 +11,18 @@ Bump the version in `mdr-process/Cargo.toml` in the same PR as the change:
   database or iRODS, or in its command line;
 - **patch** (0.2.0 -> 0.2.1) for everything else.
 
+## 0.58.0 (unreleased)
+
+- **The thumbnail is drawn from `minimal.mmcif`** (#141): once the import
+  has written the mmCIF pair, `create_preview.py` draws the thumbnail again
+  from `minimal.mmcif`, the file the site's viewer loads, and the new
+  picture's md5 and size replace the old row. The first thumbnail, drawn
+  from `minimal.pdb` before the import, stays when the redraw fails or the
+  mmCIF was not written; only the log says so. Needs
+  simulation-processing#99 (`--format`); an older `create_preview.py`
+  refuses `--format` and the PDB thumbnail stays. One more render per
+  import (seconds).
+
 ## 0.57.0 (unreleased)
 
 - **`backfill-rmsf`** (#169): RMSD and RMSF, with each RMSF value's
