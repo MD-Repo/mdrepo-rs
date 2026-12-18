@@ -1452,6 +1452,32 @@ pub fn update_simulation(
         .get_result(conn)
 }
 
+/// Write a simulation's RMSD/RMSF row, replacing every column of an
+/// existing one (null residues included)
+pub fn upsert_simulation_rmsd_rmsf(
+    conn: &mut PgConnection,
+    row: &SimulationRmsdRmsf,
+) -> QueryResult<SimulationRmsdRmsf> {
+    diesel::insert_into(md_simulation_rmsd_rmsf::table)
+        .values(row)
+        .on_conflict(md_simulation_rmsd_rmsf::simulation_id)
+        .do_update()
+        .set(row)
+        .returning(SimulationRmsdRmsf::as_returning())
+        .get_result(conn)
+}
+
+pub fn get_simulation_rmsd_rmsf(
+    conn: &mut PgConnection,
+    simulation_id: i64,
+) -> QueryResult<Option<SimulationRmsdRmsf>> {
+    md_simulation_rmsd_rmsf::table
+        .find(simulation_id)
+        .select(SimulationRmsdRmsf::as_select())
+        .first(conn)
+        .optional()
+}
+
 pub fn delete_simulation(conn: &mut PgConnection, rid: i64) -> QueryResult<usize> {
     diesel::delete(md_simulation::table.find(rid)).execute(conn)
 }

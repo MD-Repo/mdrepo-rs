@@ -35,7 +35,7 @@ use mdr_db::ops;
 use mdr_process::import::{self, Backfilled, ImportOpts};
 use mdr_process::types::{
     ExportSimulation, ImportChain, MdFile, PdbEntry, PolymerHit, PolymerLookup,
-    ResolvedLigand, UniprotEntry,
+    ResolvedLigand, RmsfResidues, UniprotEntry,
 };
 
 /// A connection whose work always rolls back, or `None` when the test DB
@@ -119,6 +119,7 @@ fn base_sim(key: &str, orcid: &str) -> ExportSimulation {
         protonation_method: None,
         rmsd_values: vec![],
         rmsf_values: vec![],
+        rmsf_residues: None,
         duration: 100.0,
         sampling_frequency: 0.1,
         sampling_frequency_ps: None,
@@ -1605,4 +1606,222 @@ fn an_agent_payload_serializes_the_flag_and_omits_missing_fields() {
     for key in ["software_name", "software_version", "temperature_kelvin"] {
         assert!(value.get(key).is_none(), "{key} serialized: {value}");
     }
+}
+
+// --------------------------------------------------
+// md_simulation_rmsd_rmsf: RMSD, RMSF and each RMSF value's residue (#169)
+
+fn two_chain_residues() -> RmsfResidues {
+    RmsfResidues {
+        chains: vec!["A".into(), "A".into(), "B".into()],
+        numbers: vec![10, 10, 1],
+        insertion_codes: vec!["".into(), "A".into(), "".into()],
+        names: vec!["ALA".into(), "GLY".into(), "LYS".into()],
+    }
+}
+
+fn rmsd_rmsf_of(c: &mut PgConnection, sim_id: i64) -> SimulationRmsdRmsf {
+    ops::get_simulation_rmsd_rmsf(c, sim_id)
+        .unwrap()
+        .expect("an md_simulation_rmsd_rmsf row")
+}
+
+fn no_residues(row: &SimulationRmsdRmsf) -> bool {
+    row.chain_labels.is_none()
+        && row.residue_numbers.is_none()
+        && row.insertion_codes.is_none()
+        && row.residue_names.is_none()
+}
+
+#[test]
+fn import_stores_rmsd_rmsf_and_each_rmsf_values_residue() {
+    let mut c = conn_or_skip!();
+    let orcid = "0000-0002-0000-0169";
+    seed_user_with_orcid(&mut c, "rmsf169", orcid);
+    let sim = ExportSimulation {
+        rmsd_values: vec![0.0, 1.0],
+        rmsf_values: vec![0.5, 1.5, 2.5],
+        rmsf_residues: Some(two_chain_residues()),
+        ..base_sim("rmsf169", orcid)
+    };
+
+    let sim_id =
+        import::import_simulation(&mut c, &sim, &ImportOpts::default()).unwrap();
+
+    assert_eq!(
+        rmsd_rmsf_of(&mut c, sim_id),
+        SimulationRmsdRmsf {
+            simulation_id: sim_id,
+            rmsd_values: vec![0.0, 1.0],
+            rmsf_values: vec![0.5, 1.5, 2.5],
+            chain_labels: Some(vec!["A".into(), "A".into(), "B".into()]),
+            residue_numbers: Some(vec![10, 10, 1]),
+            insertion_codes: Some(vec!["".into(), "A".into(), "".into()]),
+            residue_names: Some(vec!["ALA".into(), "GLY".into(), "LYS".into()]),
+        }
+    );
+}
+
+#[test]
+fn rmsf_residues_that_do_not_line_up_are_not_stored() {
+    let mut c = conn_or_skip!();
+    let orcid = "0000-0002-0000-1691";
+    seed_user_with_orcid(&mut c, "rmsf169b", orcid);
+    // Three residues for two values: off by one, as a thinned or
+    // mismatched list would be. The table's CHECK would refuse them, and
+    // the whole import with them, so they are dropped first.
+    let sim = ExportSimulation {
+        rmsf_values: vec![0.5, 1.5],
+        rmsf_residues: Some(two_chain_residues()),
+        ..base_sim("rmsf169b", orcid)
+    };
+
+    let sim_id =
+        import::import_simulation(&mut c, &sim, &ImportOpts::default()).unwrap();
+
+    let row = rmsd_rmsf_of(&mut c, sim_id);
+    assert_eq!(row.rmsf_values, vec![0.5, 1.5], "values are kept");
+    assert!(no_residues(&row), "{row:?}");
+}
+
+#[test]
+fn a_simulation_without_rmsf_residues_stores_null_residues() {
+    let mut c = conn_or_skip!();
+    let orcid = "0000-0002-0000-1692";
+    seed_user_with_orcid(&mut c, "rmsf169c", orcid);
+    let sim = ExportSimulation {
+        rmsd_values: vec![0.1],
+        rmsf_values: vec![0.5],
+        ..base_sim("rmsf169c", orcid)
+    };
+
+    let sim_id =
+        import::import_simulation(&mut c, &sim, &ImportOpts::default()).unwrap();
+
+    let row = rmsd_rmsf_of(&mut c, sim_id);
+    assert_eq!(
+        (row.rmsd_values.clone(), row.rmsf_values.clone()),
+        (vec![0.1], vec![0.5])
+    );
+    assert!(no_residues(&row), "{row:?}");
+}
+
+#[test]
+fn reimporting_replaces_or_clears_rmsd_rmsf() {
+    let mut c = conn_or_skip!();
+    let orcid = "0000-0002-0000-1693";
+    seed_user_with_orcid(&mut c, "rmsf169d", orcid);
+    let first = ExportSimulation {
+        rmsd_values: vec![0.0, 1.0],
+        rmsf_values: vec![0.5, 1.5, 2.5],
+        rmsf_residues: Some(two_chain_residues()),
+        ..base_sim("rmsf169d", orcid)
+    };
+    let sim_id =
+        import::import_simulation(&mut c, &first, &ImportOpts::default()).unwrap();
+
+    // The same simulation again, measured on one chain
+    let one_chain = ExportSimulation {
+        rmsd_values: vec![0.2],
+        rmsf_values: vec![0.7, 0.8],
+        rmsf_residues: Some(RmsfResidues {
+            chains: vec!["C".into(), "C".into()],
+            numbers: vec![1, 2],
+            insertion_codes: vec!["".into(), "".into()],
+            names: vec!["SER".into(), "THR".into()],
+        }),
+        ..base_sim("rmsf169d", orcid)
+    };
+    let again =
+        import::import_simulation(&mut c, &one_chain, &ImportOpts::default()).unwrap();
+    assert_eq!(again, sim_id);
+    let row = rmsd_rmsf_of(&mut c, sim_id);
+    assert_eq!(row.rmsd_values, vec![0.2]);
+    assert_eq!(row.residue_numbers, Some(vec![1, 2]));
+    assert_eq!(row.chain_labels, Some(vec!["C".into(), "C".into()]));
+
+    // And again from an rmsd_rmsf.json that has no residues: the old ones
+    // must not stay paired with the new values
+    let no_res = ExportSimulation {
+        rmsf_values: vec![0.9],
+        ..base_sim("rmsf169d", orcid)
+    };
+    import::import_simulation(&mut c, &no_res, &ImportOpts::default()).unwrap();
+    let row = rmsd_rmsf_of(&mut c, sim_id);
+    assert_eq!(row.rmsf_values, vec![0.9]);
+    assert!(no_residues(&row), "{row:?}");
+}
+
+#[test]
+fn the_rmsd_rmsf_row_goes_with_its_simulation() {
+    let mut c = conn_or_skip!();
+    let orcid = "0000-0002-0000-1694";
+    seed_user_with_orcid(&mut c, "rmsf169e", orcid);
+    let sim = ExportSimulation {
+        rmsf_values: vec![0.5, 1.5, 2.5],
+        rmsf_residues: Some(two_chain_residues()),
+        ..base_sim("rmsf169e", orcid)
+    };
+    let sim_id =
+        import::import_simulation(&mut c, &sim, &ImportOpts::default()).unwrap();
+    assert!(
+        ops::get_simulation_rmsd_rmsf(&mut c, sim_id)
+            .unwrap()
+            .is_some()
+    );
+
+    ops::delete_simulation(&mut c, sim_id).unwrap();
+    assert_eq!(ops::get_simulation_rmsd_rmsf(&mut c, sim_id).unwrap(), None);
+}
+
+#[test]
+fn the_table_refuses_residues_that_do_not_line_up() {
+    // The CHECK the import's own length test keeps it clear of
+    let mut c = conn_or_skip!();
+    let orcid = "0000-0002-0000-1695";
+    seed_user_with_orcid(&mut c, "rmsf169f", orcid);
+    let sim_id = import::import_simulation(
+        &mut c,
+        &base_sim("rmsf169f", orcid),
+        &ImportOpts::default(),
+    )
+    .unwrap();
+
+    let err = ops::upsert_simulation_rmsd_rmsf(
+        &mut c,
+        &SimulationRmsdRmsf {
+            simulation_id: sim_id,
+            rmsd_values: vec![],
+            rmsf_values: vec![0.5, 1.5],
+            chain_labels: Some(vec!["A".into()]),
+            residue_numbers: Some(vec![1]),
+            insertion_codes: Some(vec!["".into()]),
+            residue_names: Some(vec!["ALA".into()]),
+        },
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("residues_match"), "{err}");
+}
+
+#[test]
+fn a_payload_without_rmsf_residues_loads_as_none() {
+    let mut value =
+        serde_json::to_value(base_sim("old169", "0000-0001-0000-0000")).unwrap();
+    assert!(
+        !value.as_object().unwrap().contains_key("rmsf_residues"),
+        "None is not serialized"
+    );
+    value["rmsf_values"] = serde_json::json!([1.0]);
+    assert_eq!(read_back(value).rmsf_residues, None);
+}
+
+#[test]
+fn rmsf_residues_survive_the_payload_round_trip() {
+    let sim = ExportSimulation {
+        rmsf_values: vec![0.5, 1.5, 2.5],
+        rmsf_residues: Some(two_chain_residues()),
+        ..base_sim("trip169", "0000-0001-0000-0000")
+    };
+    let back = read_back(serde_json::to_value(&sim).unwrap());
+    assert_eq!(back.rmsf_residues, Some(two_chain_residues()));
 }

@@ -43,6 +43,12 @@
 -- Since then (2026-11-12, by hand): md-repo-app 0303
 -- (md_ligand.num_copies integer, nullable, CHECK NULL or >= 1).
 --
+-- Since then (2026-12-17, by hand): md-repo-app 0314 and 0315
+-- (md_simulation.rmsd_values and rmsf_values moved to the new
+-- md_simulation_rmsd_rmsf, one row per simulation, with each RMSF value's
+-- residue, its residues_match CHECK, and an ON DELETE CASCADE foreign key;
+-- mdrepo-rs#169). The table, its CHECK and its key are at the end.
+--
 --
 -- PostgreSQL database dump
 --
@@ -1612,8 +1618,6 @@ CREATE TABLE public.md_simulation (
     creation_date timestamp with time zone NOT NULL,
     software_id bigint,
     md_repo_ticket_id bigint,
-    rmsd_values double precision[],
-    rmsf_values double precision[],
     is_placeholder boolean NOT NULL,
     contributor_id bigint,
     unique_file_hash_string text,
@@ -4485,3 +4489,33 @@ INSERT INTO public.md_uploaded_file_type (name) VALUES
     ('Trajectories (All)'),
     ('Trajectory'),
     ('User defined file');
+
+
+--
+-- md-repo-app 0314/0315 (2026-12-17, by hand; `sqlmigrate md_repo_app` of
+-- each): md_simulation_rmsd_rmsf
+--
+
+CREATE TABLE public.md_simulation_rmsd_rmsf (
+    simulation_id bigint NOT NULL PRIMARY KEY,
+    rmsd_values double precision[] NOT NULL,
+    rmsf_values double precision[] NOT NULL,
+    chain_labels text[],
+    residue_numbers integer[],
+    insertion_codes text[],
+    residue_names text[],
+    CONSTRAINT md_simulation_rmsd_rmsf_residues_match CHECK (
+        (chain_labels IS NULL AND insertion_codes IS NULL
+         AND residue_names IS NULL AND residue_numbers IS NULL)
+        OR (chain_labels IS NOT NULL AND insertion_codes IS NOT NULL
+            AND residue_names IS NOT NULL AND residue_numbers IS NOT NULL
+            AND cardinality(chain_labels) = cardinality(rmsf_values)
+            AND cardinality(residue_numbers) = cardinality(rmsf_values)
+            AND cardinality(insertion_codes) = cardinality(rmsf_values)
+            AND cardinality(residue_names) = cardinality(rmsf_values)))
+);
+
+ALTER TABLE ONLY public.md_simulation_rmsd_rmsf
+    ADD CONSTRAINT md_simulation_rmsd_r_simulation_id_66e1dd21_fk_md_simula
+    FOREIGN KEY (simulation_id) REFERENCES public.md_simulation(id)
+    ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED;

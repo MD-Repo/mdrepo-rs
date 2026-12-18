@@ -113,8 +113,6 @@ fn seed_sim_with_flags(
             software_id: None,
             contributor_id: None,
             unique_file_hash_string: None,
-            rmsd_values: None,
-            rmsf_values: None,
             forcefield: None,
             forcefield_comments: None,
             temperature: None,

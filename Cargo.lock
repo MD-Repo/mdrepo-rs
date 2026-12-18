@@ -2064,7 +2064,7 @@ dependencies = [
 
 [[package]]
 name = "mdr-process"
-version = "0.55.1"
+version = "0.56.0"
 dependencies = [
  "anyhow",
  "assert_cmd",
