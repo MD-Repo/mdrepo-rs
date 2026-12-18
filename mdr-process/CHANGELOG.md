@@ -11,6 +11,15 @@ Bump the version in `mdr-process/Cargo.toml` in the same PR as the change:
   database or iRODS, or in its command line;
 - **patch** (0.2.0 -> 0.2.1) for everything else.
 
+## 0.58.1 (unreleased)
+
+- **Errors that say why.** A conversion that exits 0 but writes no
+  full/minimal output now shows its stderr first and only the last 40
+  lines of its stdout. Before, all of stdout came first (about 4,000
+  cpptraj lines for MDR00022148) and buried the reason. With `--log-file`,
+  the error that ends a run is also the log's last line (it went to stderr
+  only).
+
 ## 0.58.0 (unreleased)
 
 - **The thumbnail is drawn from `minimal.mmcif`** (#141): once the import

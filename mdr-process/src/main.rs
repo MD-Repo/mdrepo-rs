@@ -13,7 +13,17 @@ use which::which;
 
 // --------------------------------------------------
 fn main() {
-    if let Err(e) = run(Cli::parse()) {
+    let cli = Cli::parse();
+    let to_file = cli.log_file.is_some();
+    if let Err(e) = run(cli) {
+        // A run with --log-file is read afterwards from that file, which
+        // ended on the last step and never said why the run stopped
+        // (MDR00022148, 2026-12-16). Without one, the log is the terminal,
+        // which gets the error below.
+        if to_file {
+            log::error!("Error: {e}");
+            log::logger().flush();
+        }
         eprintln!("Error: {e}");
         std::process::exit(1);
     }

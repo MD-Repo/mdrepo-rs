@@ -869,6 +869,43 @@ fn set_placeholder(server: &Server, sim_id: u32, is_placeholder: bool) -> Result
 }
 
 // --------------------------------------------------
+/// How many of a failed conversion's last stdout lines its error keeps
+const STDOUT_TAIL: usize = 40;
+
+// --------------------------------------------------
+/// The error for a conversion that exited 0 without writing `missing`:
+/// its stderr whole, then the last `STDOUT_TAIL` lines of its stdout
+fn missing_outputs_error(
+    missing: &[String],
+    cmd: &str,
+    stdout: &str,
+    stderr: &str,
+) -> String {
+    format!(
+        "Command succeeded but failed to create {}: {cmd}\nstderr:\n{}\nstdout:\n{}",
+        missing.join(", "),
+        stderr.trim_end(),
+        last_lines(stdout, STDOUT_TAIL),
+    )
+}
+
+// --------------------------------------------------
+/// The last `n` lines of `text`, after a note of how many came before when
+/// any did; trailing blank lines are not counted
+fn last_lines(text: &str, n: usize) -> String {
+    let lines: Vec<&str> = text.trim_end().lines().collect();
+    if lines.len() <= n {
+        return lines.join("\n");
+    }
+    let skipped = lines.len() - n;
+    format!(
+        "[{skipped} earlier line{} not shown]\n{}",
+        if skipped == 1 { "" } else { "s" },
+        lines[skipped..].join("\n")
+    )
+}
+
+// --------------------------------------------------
 pub fn make_thumbnail(
     thumbnail: &Path,
     sampled_trajectory: &Path,
@@ -1346,14 +1383,16 @@ pub fn process_trajectory(args: ProcessTrajectoryArgs) -> Result<ProcessedTrajec
         if !missing.is_empty() {
             // A missing full/minimal output is fatal: the steps below require
             // these files, and a partial result must never be recorded as a
-            // success. The command exited 0 but produced nothing, so the reason
-            // (if any) is usually on stdout -- include both streams inline.
-            bail!(
-                "Command succeeded but failed to create {}: {cmd:?}\n{}\n{}",
-                missing.join(", "),
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr),
-            );
+            // success. The command exited 0 but produced nothing: the reason
+            // is on stderr (its warnings) or at the end of stdout. stderr
+            // comes first: stdout whole is cpptraj's every line, about 4,000
+            // for MDR00022148, which buried the three that said why.
+            bail!(missing_outputs_error(
+                &missing,
+                &format!("{cmd:?}"),
+                &String::from_utf8_lossy(&output.stdout),
+                &String::from_utf8_lossy(&output.stderr),
+            ));
         }
 
         // The wrapper reports what the SOURCE trajectory held, before this
@@ -5745,6 +5784,76 @@ esac
             "drawn from minimal.pdb"
         );
         assert!(calls(d).is_empty());
+    }
+
+    #[test]
+    fn missing_outputs_error_puts_stderr_before_a_short_stdout() {
+        // MDR00022148: ~4,000 lines of cpptraj, the reason in 3 stderr lines
+        let stdout: String =
+            (1..=3970).map(|i| format!("cpptraj line {i}\n")).collect();
+        let stderr = "[!] Coordinate file atom count (1) doesn't match topology (294)\n\
+            [!] Could not generate full.gro: 'Atom' object has no attribute 'xx'\n\
+            [!] Could not generate minimal.gro: 'Atom' object has no attribute 'xx'\n";
+        let missing = vec!["full.gro".to_string(), "minimal.gro".to_string()];
+        let e = missing_outputs_error(&missing, "\"uv\" \"run\"", &stdout, stderr);
+        let lines: Vec<&str> = e.lines().collect();
+        assert_eq!(
+            lines[0],
+            "Command succeeded but failed to create full.gro, minimal.gro: \"uv\" \"run\""
+        );
+        assert_eq!(lines[1], "stderr:");
+        assert!(lines[2].contains("atom count (1)"));
+        assert!(lines[4].contains("minimal.gro"));
+        assert_eq!(lines[5], "stdout:");
+        assert_eq!(lines[6], "[3930 earlier lines not shown]");
+        assert_eq!(lines[7], "cpptraj line 3931");
+        assert_eq!(*lines.last().unwrap(), "cpptraj line 3970");
+        assert_eq!(lines.len(), 7 + 40);
+    }
+
+    #[test]
+    fn missing_outputs_error_with_empty_streams() {
+        let e = missing_outputs_error(&["full.gro".to_string()], "cmd", "", "");
+        assert_eq!(
+            e,
+            "Command succeeded but failed to create full.gro: cmd\nstderr:\n\nstdout:\n"
+        );
+    }
+
+    #[test]
+    fn last_lines_keeps_short_text_whole() {
+        assert_eq!(last_lines("a\nb\nc\n", 3), "a\nb\nc");
+        assert_eq!(last_lines("a\nb", 40), "a\nb");
+        assert_eq!(last_lines("", 40), "");
+        assert_eq!(last_lines("\n\n\n", 2), "");
+    }
+
+    #[test]
+    fn last_lines_says_how_many_it_left_out() {
+        let text: String = (1..=4000).map(|i| format!("line {i}\n")).collect();
+        let got = last_lines(&text, 40);
+        let lines: Vec<&str> = got.lines().collect();
+        assert_eq!(lines.len(), 41);
+        assert_eq!(lines[0], "[3960 earlier lines not shown]");
+        assert_eq!(lines[1], "line 3961");
+        assert_eq!(lines[40], "line 4000");
+        assert_eq!(last_lines("a\nb\nc", 2), "[1 earlier line not shown]\nb\nc");
+    }
+
+    #[test]
+    fn last_lines_does_not_count_trailing_blank_lines() {
+        assert_eq!(
+            last_lines("a\nb\nc\n\n\n", 2),
+            "[1 earlier line not shown]\nb\nc"
+        );
+    }
+
+    #[test]
+    fn last_lines_keeps_utf8_whole() {
+        assert_eq!(
+            last_lines("Å\nβ\n→ done", 2),
+            "[1 earlier line not shown]\nβ\n→ done"
+        );
     }
 
     /// A fake uv for get_rmsd_rmsf.py and sample_trajectory.py: records
