@@ -14,6 +14,40 @@ fn dies_empty_dir() -> Result<()> {
     Ok(())
 }
 
+// --- the final error in --log-file ---
+
+#[test]
+fn the_error_goes_to_the_log_file() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let log = dir.path().join("run.log");
+    let out = cargo_bin_cmd!()
+        .args(["--log-file", log.to_str().unwrap(), COMMAND, EMPTY_DIR])
+        .output()?;
+    assert!(!out.status.success());
+    let stderr = String::from_utf8(out.stderr)?;
+    let error = stderr
+        .lines()
+        .find(|l| l.starts_with("Error: "))
+        .expect("an error on stderr")
+        .to_string();
+    let logged = std::fs::read_to_string(&log)?;
+    let last = logged.lines().last().expect("a log line");
+    assert!(last.contains("ERROR"), "{last}");
+    assert!(last.ends_with(&error), "{last:?} vs {error:?}");
+    Ok(())
+}
+
+#[test]
+fn without_a_log_file_the_error_is_not_printed_twice() -> Result<()> {
+    let out = cargo_bin_cmd!().args([COMMAND, EMPTY_DIR]).output()?;
+    assert!(!out.status.success());
+    let stdout = String::from_utf8(out.stdout)?;
+    let stderr = String::from_utf8(out.stderr)?;
+    assert!(stderr.contains("Error: "), "{stderr}");
+    assert!(!stdout.contains("Error: "), "{stdout}");
+    Ok(())
+}
+
 // --- validate --agent-imported (mdrepo-agent#105) ---
 //
 // The TOML mdrepo-agent wrote for Zenodo 8420199 (GROMACS with a generated
