@@ -7,7 +7,7 @@ edition = "2024"
 anyhow = "1.0.102"
 clap = { version = "4.6.0", features = ["derive"] }
 libmdrepo = { path = "../libmdrepo" }
-self_update = { version = "0.44", features = ["archive-tar", "archive-zip", "compression-flate2", "compression-zip-deflate"] }
+self_update = { version = "1.4", features = ["archive-tar", "archive-zip", "compression-tar-gz", "compression-zip-deflate"] }
 strum_macros = "0.28"
 
 [dev-dependencies]
