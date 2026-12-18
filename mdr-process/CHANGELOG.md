@@ -11,6 +11,18 @@ Bump the version in `mdr-process/Cargo.toml` in the same PR as the change:
   database or iRODS, or in its command line;
 - **patch** (0.2.0 -> 0.2.1) for everything else.
 
+## 0.59.0 (unreleased)
+
+- **CHARMM's `HSC` is histidine.** `HSC`, the older CHARMM name for the
+  charged histidine (`HSP` now), was not in the residue tables, so each one
+  came out `X` in `md_polymer.sequence`, kept `HSC` in `residues`, and gave
+  the protein its own `md_polymer` row. It now folds to `HIS` / `H` like
+  `HSP`. In prod, 391 residues in 73 polymers (73 simulations,
+  MDR00021551-MDR00065725) carry it; those rows are not changed here. The
+  PDB's `HSC` is also a ligand, (S)-3-hydroxydecanoyl-CoA, so the name
+  alone does not make a residue an amino acid: only one with a backbone
+  (N, CA, C) is read as histidine.
+
 ## 0.58.1 (unreleased)
 
 - **Errors that say why.** A conversion that exits 0 but writes no
