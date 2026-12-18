@@ -26,6 +26,14 @@ a structure format processing can read`.
 but picks it only when the directory holds no other structure file, so a
 PDB entry fetched for reference is not taken for the simulated system.
 
+### `mdr-meta upgrade` no longer needs OpenSSL
+
+`mdr-meta upgrade` now uses rustls for HTTPS instead of the system's
+OpenSSL, so the Linux binary no longer links `libssl`/`libcrypto` and runs
+where they are missing (a minimal container, for example). Upgrading works
+as before: it downloads the newest release for your platform and replaces
+the running binary.
+
 ## 0.3.32
 
 ### `mdr-meta upgrade` looks in MD-Repo/mdrepo-rs
