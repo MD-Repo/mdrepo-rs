@@ -691,11 +691,29 @@ fn add_import_mmcifs(
         mdr_db::ops::set_ligand_num_copies(&mut conn, ligand_id, copies)?;
     }
 
-    let mut files = vec![];
-    for (file_type, path) in [
+    // mdrepo-rs#141: the thumbnail again, from the mmCIF the site shows.
+    // Recorded again below (its md5 and size change) only when redrawn;
+    // else the one from minimal.pdb stands, and only the log says so.
+    let mut outputs = vec![
         ("Processed mmCIF structure", &full),
         ("Minimal mmCIF structure", &min),
-    ] {
+    ];
+    match thumbnail_from_mmcif(
+        &example.thumbnail_png,
+        &example.sampled_xtc,
+        &min,
+        script_dir,
+        uv,
+    ) {
+        Ok(()) => {
+            debug!("Thumbnail drawn again from {}", min.display());
+            outputs.push(("Preview image", &example.thumbnail_png));
+        }
+        Err(e) => warn!("The thumbnail stays the one from minimal.pdb: {e}"),
+    }
+
+    let mut files = vec![];
+    for (file_type, path) in outputs {
         let name = path
             .file_name()
             .ok_or_else(|| anyhow!("No filename for '{}'", path.display()))?
@@ -862,25 +880,88 @@ pub fn make_thumbnail(
         debug!("Thumbnail exists");
     } else {
         debug!("Creating thumbnail");
-        let preview = script_dir.join("create_preview.py");
-        let mut cmd = Command::new(uv);
-        cmd.current_dir(script_dir).args([
-            "run",
-            preview.to_string_lossy().as_ref(),
-            "--trajectory",
-            sampled_trajectory.to_string_lossy().as_ref(),
-            "--structure",
-            min_pdb.to_string_lossy().as_ref(),
-            "--out-file",
-            thumbnail.to_string_lossy().as_ref(),
-        ]);
-        run_helper(&mut cmd, "Creating the thumbnail")?;
-
-        if !file_exists(thumbnail) {
-            bail!(r#"Failed to create "{}""#, thumbnail.display());
-        }
+        render_preview(thumbnail, sampled_trajectory, min_pdb, None, script_dir, uv)?;
     }
     Ok(())
+}
+
+// --------------------------------------------------
+/// `create_preview.py` on `structure` + `sampled_trajectory` into `out`.
+/// `format` (`--format`) names the structure's format outright; None
+/// leaves it to the script, which every simulation-processing reads as a
+/// PDB before simulation-processing#99 and by its extension after.
+fn render_preview(
+    out: &Path,
+    sampled_trajectory: &Path,
+    structure: &Path,
+    format: Option<&str>,
+    script_dir: &Path,
+    uv: &Path,
+) -> Result<()> {
+    let preview = script_dir.join("create_preview.py");
+    let mut cmd = Command::new(uv);
+    cmd.current_dir(script_dir).args([
+        "run",
+        preview.to_string_lossy().as_ref(),
+        "--trajectory",
+        sampled_trajectory.to_string_lossy().as_ref(),
+        "--structure",
+        structure.to_string_lossy().as_ref(),
+        "--out-file",
+        out.to_string_lossy().as_ref(),
+    ]);
+    if let Some(format) = format {
+        cmd.args(["--format", format]);
+    }
+    run_helper(&mut cmd, "Creating the thumbnail")?;
+
+    if !file_exists(out) {
+        bail!(r#"Failed to create "{}""#, out.display());
+    }
+    Ok(())
+}
+
+// --------------------------------------------------
+/// The temporary name a thumbnail is redrawn under (`thumbnail_from_mmcif`):
+/// beside it, ending in .png, which create_preview.py's screenshot needs
+const THUMBNAIL_REDRAW: &str = "thumbnail.mmcif.tmp.png";
+
+// --------------------------------------------------
+/// mdrepo-rs#141: draw `thumbnail` again from `min_mmcif`, the structure
+/// the site's viewer loads, once the import has written it. Drawn first
+/// under `THUMBNAIL_REDRAW` and renamed over `thumbnail` only when that
+/// worked, so on any failure `thumbnail` -- drawn from minimal.pdb before
+/// the import -- is left as it was, and the error says why.
+///
+/// `--format mmcif` is passed outright: a simulation-processing from before
+/// it read mmCIF (before simulation-processing#99) refuses the argument
+/// (argparse's exit 2) rather than reading the mmCIF as a PDB and drawing
+/// nonsense.
+pub fn thumbnail_from_mmcif(
+    thumbnail: &Path,
+    sampled_trajectory: &Path,
+    min_mmcif: &Path,
+    script_dir: &Path,
+    uv: &Path,
+) -> Result<()> {
+    if !min_mmcif.is_file() {
+        bail!(r#"No "{}""#, min_mmcif.display());
+    }
+    let tmp = thumbnail.with_file_name(THUMBNAIL_REDRAW);
+    let _ = fs::remove_file(&tmp);
+    let drawn = render_preview(
+        &tmp,
+        sampled_trajectory,
+        min_mmcif,
+        Some("mmcif"),
+        script_dir,
+        uv,
+    )
+    .and_then(|()| Ok(fs::rename(&tmp, thumbnail)?));
+    if drawn.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    drawn
 }
 
 // --------------------------------------------------
@@ -5467,6 +5548,203 @@ printf '{{"source": "guessed", "source_file": null, "atoms_from": "%s", "warning
             .map(str::to_string)
             .collect();
         (calls, fs::read_to_string(full_psf).unwrap())
+    }
+
+    /// A fake uv for create_preview.py: records each call in `calls`;
+    /// `mode` "new" writes "drawn from <structure>" to --out-file; "old"
+    /// refuses --format with argparse's exit 2, as the script did before
+    /// mmCIF, and else writes as "new"; "empty" writes an empty file;
+    /// "none" exits 0 writing nothing; "fail" exits 1
+    fn fake_preview_uv(dir: &Path, mode: &str) -> (PathBuf, PathBuf) {
+        let script_dir = dir.join("sp");
+        fs::create_dir_all(&script_dir).unwrap();
+        let uv = fake_tool(
+            dir,
+            "uv",
+            &format!(
+                r#"echo "$*" >> {calls}
+mode={mode}
+case " $* " in *" --format "*)
+  if [ $mode = old ]; then echo "error: unrecognized arguments: --format mmcif" >&2; exit 2; fi;;
+esac
+if [ $mode = fail ]; then echo "render attempt 4/4 failed: boom" >&2; exit 1; fi
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --structure) structure=$2; shift;;
+    --out-file) out=$2; shift;;
+  esac
+  shift
+done
+case $mode in
+  none) ;;
+  empty) : > "$out";;
+  *) printf 'drawn from %s' "$structure" > "$out";;
+esac
+"#,
+                calls = dir.join("calls").display()
+            ),
+        );
+        (uv, script_dir)
+    }
+
+    /// A folder with a thumbnail drawn from minimal.pdb, minimal.mmcif and
+    /// sampled.xtc; returns it and the three paths
+    fn redraw_folder() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let (thumb, mmcif, xtc) = (
+            d.join("thumbnail.png"),
+            d.join("minimal.mmcif"),
+            d.join("sampled.xtc"),
+        );
+        fs::write(&thumb, "drawn from minimal.pdb").unwrap();
+        fs::write(&mmcif, "data_x\n").unwrap();
+        fs::write(&xtc, "xtc").unwrap();
+        (dir, thumb, mmcif, xtc)
+    }
+
+    #[test]
+    fn thumbnail_from_mmcif_replaces_the_pdb_one() {
+        let (dir, thumb, mmcif, xtc) = redraw_folder();
+        let d = dir.path();
+        let (uv, sp) = fake_preview_uv(d, "new");
+        thumbnail_from_mmcif(&thumb, &xtc, &mmcif, &sp, &uv).unwrap();
+        assert_eq!(
+            fs::read_to_string(&thumb).unwrap(),
+            format!("drawn from {}", mmcif.display())
+        );
+        assert!(!d.join(THUMBNAIL_REDRAW).exists());
+        let calls = calls(d);
+        assert_eq!(calls.len(), 1);
+        let call = &calls[0];
+        assert!(call.contains(&format!("--structure {}", mmcif.display())));
+        assert!(call.contains(&format!("--trajectory {}", xtc.display())));
+        assert!(call.contains(" --format mmcif"));
+        assert!(call.contains(&format!(
+            "--out-file {}",
+            d.join(THUMBNAIL_REDRAW).display()
+        )));
+        assert!(call.contains("create_preview.py"));
+    }
+
+    #[test]
+    fn thumbnail_from_mmcif_with_an_old_script_keeps_the_pdb_one() {
+        let (dir, thumb, mmcif, xtc) = redraw_folder();
+        let d = dir.path();
+        let (uv, sp) = fake_preview_uv(d, "old");
+        let e = thumbnail_from_mmcif(&thumb, &xtc, &mmcif, &sp, &uv).unwrap_err();
+        assert!(
+            e.to_string().contains("unrecognized arguments: --format"),
+            "{e}"
+        );
+        assert_eq!(
+            fs::read_to_string(&thumb).unwrap(),
+            "drawn from minimal.pdb"
+        );
+        assert!(!d.join(THUMBNAIL_REDRAW).exists());
+        // once: an old script is not asked again the old way
+        assert_eq!(calls(d).len(), 1);
+    }
+
+    #[test]
+    fn thumbnail_from_mmcif_failures_keep_the_pdb_one() {
+        for (mode, why) in [
+            ("fail", "boom"),
+            ("none", "Failed to create"),
+            // file_exists takes an empty file for none
+            ("empty", "Failed to create"),
+        ] {
+            let (dir, thumb, mmcif, xtc) = redraw_folder();
+            let d = dir.path();
+            let (uv, sp) = fake_preview_uv(d, mode);
+            let e = thumbnail_from_mmcif(&thumb, &xtc, &mmcif, &sp, &uv).unwrap_err();
+            assert!(e.to_string().contains(why), "{mode}: {e}");
+            assert_eq!(
+                fs::read_to_string(&thumb).unwrap(),
+                "drawn from minimal.pdb",
+                "{mode}"
+            );
+            assert!(!d.join(THUMBNAIL_REDRAW).exists(), "{mode}");
+        }
+    }
+
+    #[test]
+    fn thumbnail_from_mmcif_without_the_mmcif_runs_nothing() {
+        let (dir, thumb, mmcif, xtc) = redraw_folder();
+        let d = dir.path();
+        fs::remove_file(&mmcif).unwrap();
+        let (uv, sp) = fake_preview_uv(d, "new");
+        let e = thumbnail_from_mmcif(&thumb, &xtc, &mmcif, &sp, &uv).unwrap_err();
+        assert!(e.to_string().contains("minimal.mmcif"), "{e}");
+        assert!(calls(d).is_empty());
+        assert_eq!(
+            fs::read_to_string(&thumb).unwrap(),
+            "drawn from minimal.pdb"
+        );
+    }
+
+    #[test]
+    fn thumbnail_from_mmcif_overwrites_a_leftover_redraw() {
+        let (dir, thumb, mmcif, xtc) = redraw_folder();
+        let d = dir.path();
+        fs::write(d.join(THUMBNAIL_REDRAW), "from a run that died").unwrap();
+        // a script that writes nothing must not leave the leftover to be
+        // taken as its picture
+        let (uv, sp) = fake_preview_uv(d, "none");
+        assert!(thumbnail_from_mmcif(&thumb, &xtc, &mmcif, &sp, &uv).is_err());
+        assert_eq!(
+            fs::read_to_string(&thumb).unwrap(),
+            "drawn from minimal.pdb"
+        );
+        assert!(!d.join(THUMBNAIL_REDRAW).exists());
+    }
+
+    #[test]
+    fn thumbnail_from_mmcif_through_a_symlink_keeps_the_link() {
+        // the processed folder links to the thumbnail; the push follows it
+        let (dir, thumb, mmcif, xtc) = redraw_folder();
+        let d = dir.path();
+        let processed = d.join("processed");
+        fs::create_dir_all(&processed).unwrap();
+        std::os::unix::fs::symlink(&thumb, processed.join("thumbnail.png")).unwrap();
+        let (uv, sp) = fake_preview_uv(d, "new");
+        thumbnail_from_mmcif(&thumb, &xtc, &mmcif, &sp, &uv).unwrap();
+        assert_eq!(
+            fs::read_to_string(processed.join("thumbnail.png")).unwrap(),
+            format!("drawn from {}", mmcif.display())
+        );
+    }
+
+    #[test]
+    fn make_thumbnail_does_not_name_a_format() {
+        // the first thumbnail, from minimal.pdb, works with any script
+        let (dir, thumb, _, xtc) = redraw_folder();
+        let d = dir.path();
+        fs::remove_file(&thumb).unwrap();
+        let pdb = d.join("minimal.pdb");
+        fs::write(&pdb, "END\n").unwrap();
+        let (uv, sp) = fake_preview_uv(d, "old");
+        make_thumbnail(&thumb, &xtc, &pdb, &sp, &uv).unwrap();
+        assert_eq!(
+            fs::read_to_string(&thumb).unwrap(),
+            format!("drawn from {}", pdb.display())
+        );
+        let calls = calls(d);
+        assert_eq!(calls.len(), 1);
+        assert!(!calls[0].contains("--format"));
+    }
+
+    #[test]
+    fn make_thumbnail_keeps_one_already_there() {
+        let (dir, thumb, _, xtc) = redraw_folder();
+        let d = dir.path();
+        let (uv, sp) = fake_preview_uv(d, "new");
+        make_thumbnail(&thumb, &xtc, &d.join("minimal.pdb"), &sp, &uv).unwrap();
+        assert_eq!(
+            fs::read_to_string(&thumb).unwrap(),
+            "drawn from minimal.pdb"
+        );
+        assert!(calls(d).is_empty());
     }
 
     /// A fake uv for get_rmsd_rmsf.py and sample_trajectory.py: records
