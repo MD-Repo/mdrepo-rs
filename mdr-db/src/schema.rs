@@ -200,6 +200,24 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    md_related_group (id) {
+        id -> Int8,
+        topology_md5 -> Nullable<Varchar>,
+        created_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    md_related_simulation (id) {
+        id -> Int8,
+        group_id -> Int8,
+        simulation_id -> Int8,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     md_replicate (id) {
         id -> Int8,
         trajectory_file_name -> Varchar,
@@ -240,6 +258,7 @@ diesel::table! {
         irods_ticket -> Nullable<Varchar>,
         superseding_simulation_id -> Nullable<Int4>,
         is_agent_imported -> Bool,
+        promoted_to_production_id -> Nullable<Int8>,
     }
 }
 
@@ -462,6 +481,8 @@ diesel::allow_tables_to_appear_in_same_query!(
     md_polymer_uniprot,
     md_processed_file,
     md_pub,
+    md_related_group,
+    md_related_simulation,
     md_replicate,
     md_simulation,
     md_simulation_collection,

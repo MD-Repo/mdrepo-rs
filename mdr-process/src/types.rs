@@ -93,6 +93,11 @@ pub enum Command {
     /// Reprocess an existing simulation
     Reprocess(ReprocessArgs),
 
+    /// Publish staging simulations on production under new ids: copy their
+    /// rows (MD-Repo/mdrepo-agent#138). Prints the staging-to-production
+    /// id mapping as JSON on stdout; the log goes to stderr
+    Promote(PromoteArgs),
+
     /// Use ticket ID to download and process
     Ticket(TicketArgs),
 
@@ -624,6 +629,27 @@ pub struct ReprocessArgs {
     /// Streams python-irodsclient may open for a single `put`
     #[arg(long, value_name = "N", default_value_t = DEFAULT_PUSH_TRANSFER_THREADS)]
     pub transfer_threads: usize,
+}
+
+// --------------------------------------------------
+#[derive(Debug, Parser)]
+pub struct PromoteArgs {
+    /// Staging simulation ids, e.g. 4934 or MDR00004934
+    #[arg(
+        value_name = "SIM_ID",
+        required = true,
+        value_parser = crate::promote::parse_simulation_id
+    )]
+    pub simulation_ids: Vec<i64>,
+
+    /// Make the production simulations public; they are private without it
+    #[arg(long)]
+    pub public: bool,
+
+    /// Read staging and production and say what would be done; change
+    /// nothing
+    #[arg(short, long)]
+    pub dry_run: bool,
 }
 
 // --------------------------------------------------

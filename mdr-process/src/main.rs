@@ -4,7 +4,7 @@ use libmdrepo::metadata::MetaCheckOptions;
 use log::info;
 use mdr_process::{
     backfill, backfill_declared, backfill_rmsf, backfill_uniprot, output_checks,
-    process, replicates, reprocess, residue_formulas, sequence, ticket,
+    process, promote, replicates, reprocess, residue_formulas, sequence, ticket,
     types::{Cli, Command, LogLevel},
     validate,
 };
@@ -44,6 +44,10 @@ fn run(args: Cli) -> Result<()> {
             // `meta-check --json` owns stdout: a program parses it as one
             // JSON object, so the log goes to stderr there
             _ if matches!(&args.command, Command::MetaCheck(a) if a.json) => {
+                env_logger::Target::Stderr
+            }
+            // `promote` prints its id mapping on stdout for mdrepo-agent
+            _ if matches!(&args.command, Command::Promote(_)) => {
                 env_logger::Target::Stderr
             }
             _ => env_logger::Target::Stdout,
@@ -101,6 +105,12 @@ fn run(args: Cli) -> Result<()> {
         }
         Command::BackfillRmsf(args) => {
             backfill_rmsf::backfill_rmsf(args)?;
+            info!("Finished");
+            Ok(())
+        }
+        Command::Promote(args) => {
+            let done = promote::promote(args)?;
+            println!("{}", serde_json::to_string_pretty(&done)?);
             info!("Finished");
             Ok(())
         }
