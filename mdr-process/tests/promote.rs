@@ -708,3 +708,109 @@ fn knows_every_simulation_column() {
         .collect();
     assert!(unknown.is_empty(), "promote does not know {unknown:?}");
 }
+
+fn put_in_group(c: &mut PgConnection, group: i64, sim: i64) {
+    ops::add_related_simulation(
+        c,
+        NewRelatedSimulation {
+            group_id: group,
+            simulation_id: sim,
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn the_mark_is_set_once() {
+    conns_or_skip!(_guard, stg, _prod);
+    let sid = seed_staging(stg, "t09");
+    assert_eq!(ops::get_promoted_to(stg, sid).unwrap(), None);
+    ops::set_promoted_to(stg, sid, 108600).unwrap();
+    assert_eq!(ops::get_promoted_to(stg, sid).unwrap(), Some(108600));
+    // The same id again is fine; another is refused
+    ops::set_promoted_to(stg, sid, 108600).unwrap();
+    assert!(ops::set_promoted_to(stg, sid, 108601).is_err());
+    assert_eq!(ops::get_promoted_to(stg, sid).unwrap(), Some(108600));
+}
+
+#[test]
+fn groupmates_share_one_production_group() {
+    conns_or_skip!(_guard, stg, prod);
+    seed_admin(prod);
+    let (a, b) = (seed_staging(stg, "t10"), seed_staging(stg, "t11"));
+    let lone = seed_staging(stg, "t12");
+    let group = ops::insert_related_group(stg, NewRelatedGroup { topology_md5: None })
+        .unwrap()
+        .id;
+    put_in_group(stg, group, a);
+    put_in_group(stg, group, b);
+
+    // Not in a group: nothing
+    let p_lone = promote::copy_rows(prod, &load(stg, lone), false).unwrap();
+    assert_eq!(
+        promote::copy_group(stg, prod, lone, p_lone, false).unwrap(),
+        None
+    );
+
+    // The first of a group gets a new production group...
+    let pa = promote::copy_rows(prod, &load(stg, a), false).unwrap();
+    assert_eq!(promote::copy_group(stg, prod, a, pa, true).unwrap(), None);
+    assert_eq!(
+        ops::find_related_group(prod, pa).unwrap().map(|g| g.id),
+        None
+    );
+    let ga = promote::copy_group(stg, prod, a, pa, false)
+        .unwrap()
+        .unwrap();
+    // ...and a rerun leaves it there
+    assert_eq!(
+        promote::copy_group(stg, prod, a, pa, false).unwrap(),
+        Some(ga)
+    );
+
+    // The next joins it once the first is marked promoted
+    ops::set_promoted_to(stg, a, pa).unwrap();
+    let pb = promote::copy_rows(prod, &load(stg, b), false).unwrap();
+    assert_eq!(
+        promote::copy_group(stg, prod, b, pb, true).unwrap(),
+        Some(ga)
+    );
+    assert_eq!(
+        promote::copy_group(stg, prod, b, pb, false).unwrap(),
+        Some(ga)
+    );
+    assert_eq!(
+        ops::list_related_simulation_ids(prod, ga).unwrap(),
+        [pa, pb]
+    );
+}
+
+#[test]
+fn a_group_with_a_topology_md5_is_found_by_it() {
+    conns_or_skip!(_guard, stg, prod);
+    seed_admin(prod);
+    let md5 = "0123456789abcdef0123456789abcdef";
+    let sid = seed_staging(stg, "t13");
+    let group = ops::insert_related_group(
+        stg,
+        NewRelatedGroup {
+            topology_md5: Some(md5.into()),
+        },
+    )
+    .unwrap()
+    .id;
+    put_in_group(stg, group, sid);
+    let theirs = ops::insert_related_group(
+        prod,
+        NewRelatedGroup {
+            topology_md5: Some(md5.into()),
+        },
+    )
+    .unwrap()
+    .id;
+    let pid = promote::copy_rows(prod, &load(stg, sid), false).unwrap();
+    assert_eq!(
+        promote::copy_group(stg, prod, sid, pid, false).unwrap(),
+        Some(theirs)
+    );
+}

@@ -11,6 +11,26 @@ Bump the version in `mdr-process/Cargo.toml` in the same PR as the change:
   database or iRODS, or in its command line;
 - **patch** (0.2.0 -> 0.2.1) for everything else.
 
+## 0.60.0 (unreleased)
+
+- **`promote`: publish staging simulations on production**
+  (MD-Repo/mdrepo-agent#138; #151-#157). `mdr-process promote SIM_ID...`
+  copies each staging simulation's rows to production under a new id (one
+  transaction; shared rows found by natural key as the import finds them,
+  never changed), puts it in the production group matching its staging
+  related group, moves its iRODS collection (`gocmd mv`, a catalog rename
+  within the zone) and preview directory (`mv` on the media host), writes
+  the new id into `full.mmcif` and `minimal.mmcif` and their rows' md5 and
+  size, and finally sets `promoted_to_production_id` on the staging row.
+  Owner `mdrepo_admin`; private unless `--public`; only finished agent
+  imports. Each step tells from the systems whether it has run, so a rerun
+  finishes a promotion that stopped. `--dry-run` reads both servers, iRODS
+  and the media host, and checks the mmCIFs would rewrite, changing
+  nothing. Prints `[{staging_id, production_id, status}]` on stdout; the log
+  goes to stderr. Needs `STAGING_DSN`, `PRODUCTION_DSN`, `SCRIPT_DIR` (for
+  the media host's credentials), `gocmd` and `uv`, and md-repo-app 0316 on
+  staging.
+
 ## 0.59.0 (unreleased)
 
 - **CHARMM's `HSC` is histidine.** `HSC`, the older CHARMM name for the

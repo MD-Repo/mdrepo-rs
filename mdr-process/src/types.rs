@@ -94,8 +94,11 @@ pub enum Command {
     Reprocess(ReprocessArgs),
 
     /// Publish staging simulations on production under new ids: copy their
-    /// rows (MD-Repo/mdrepo-agent#138). Prints the staging-to-production
-    /// id mapping as JSON on stdout; the log goes to stderr
+    /// rows, move their iRODS collection and previews, write the new id
+    /// into their mmCIFs and mark them promoted on staging
+    /// (MD-Repo/mdrepo-agent#138). Rerun to finish one that stopped half
+    /// way. Prints the staging-to-production id mapping as JSON on stdout;
+    /// the log goes to stderr
     Promote(PromoteArgs),
 
     /// Use ticket ID to download and process
@@ -650,6 +653,15 @@ pub struct PromoteArgs {
     /// nothing
     #[arg(short, long)]
     pub dry_run: bool,
+
+    /// simulation-processing's python directory, whose `.env` reaches the
+    /// media host [default: $SCRIPT_DIR]
+    #[arg(short('S'), long, value_name = "SCRIPT_DIR")]
+    pub script_dir: Option<PathBuf>,
+
+    /// Where the mmCIFs are rewritten [default: the system temp directory]
+    #[arg(short, long, value_name = "WORK_DIR")]
+    pub work_dir: Option<PathBuf>,
 }
 
 // --------------------------------------------------

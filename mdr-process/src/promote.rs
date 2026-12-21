@@ -27,7 +27,9 @@
 //! `creation_date` and `alias`, which promote copies verbatim. Production rows
 //! are written in one transaction, so they are either all there or none are.
 
-use crate::{import::ADMIN_USERNAME, ticket::dsn_for, types::PromoteArgs};
+use crate::{
+    import::ADMIN_USERNAME, promote_files, ticket::dsn_for, types::PromoteArgs,
+};
 use anyhow::{Context, Result, anyhow, bail};
 use diesel::{connection::Connection, pg::PgConnection, prelude::*};
 use dotenvy::dotenv;
@@ -38,7 +40,12 @@ use mdr_db::{
     schema::{md_creator, md_simulation_creator},
 };
 use serde::Serialize;
-use std::{collections::HashMap, env};
+use std::{
+    collections::HashMap,
+    env,
+    path::{Path, PathBuf},
+};
+use which::which;
 
 use crate::types::Server;
 
@@ -93,48 +100,159 @@ pub const SIMULATION_COLUMNS: &[&str] = &[
 pub struct Promoted {
     pub staging_id: i64,
     pub production_id: i64,
-    /// What this run did: `promoted`, `resumed` (an earlier run had written
-    /// the rows) or `planned` (`--dry-run`; `production_id` is 0)
+    /// What this run did: `promoted`; `resumed` (it finished what an earlier
+    /// run started); `already` (promoted before, nothing to do); or with
+    /// `--dry-run`, `planned` (`production_id` is 0) or `resumable` (an
+    /// earlier run started it)
     pub status: String,
+}
+
+impl Promoted {
+    fn new(staging_id: i64, production_id: i64, status: &str) -> Self {
+        Promoted {
+            staging_id,
+            production_id,
+            status: status.to_string(),
+        }
+    }
 }
 
 // --------------------------------------------------
 pub fn promote(args: &PromoteArgs) -> Result<Vec<Promoted>> {
     dotenv().ok();
+    let script_dir = args.script_dir.clone().unwrap_or(PathBuf::from(
+        env::var("SCRIPT_DIR").map_err(|e| anyhow!("SCRIPT_DIR: {e}"))?,
+    ));
+    let uv = which("uv").map_err(|e| anyhow!("Failed to find uv ({e})"))?;
+    let work_dir = args.work_dir.clone().unwrap_or_else(env::temp_dir);
     let mut staging = connect(&Server::Staging)?;
     let mut production = connect(&Server::Production)?;
 
     let mut done = vec![];
     for &staging_id in &args.simulation_ids {
-        let slug = slug(staging_id);
-        let rows = StagingRows::load(&mut staging, staging_id)
-            .with_context(|| format!("reading {slug} from staging"))?;
-        rows.check()?;
-
-        let existing = find_promoted(&mut production, &rows.sim)?;
-        let (production_id, status) = match existing {
-            Some(id) => {
-                info!("{slug}: production {} already has its rows", self::slug(id));
-                (id, "resumed")
-            }
-            None if args.dry_run => {
-                info!("{slug}: would copy {}", rows.summary());
-                (0, "planned")
-            }
-            None => {
-                let id = copy_rows(&mut production, &rows, args.public)
-                    .with_context(|| format!("copying {slug} to production"))?;
-                info!("{slug}: copied {} to {}", rows.summary(), self::slug(id));
-                (id, "promoted")
-            }
-        };
-        done.push(Promoted {
+        let one = promote_one(
+            &mut staging,
+            &mut production,
+            &script_dir,
+            &uv,
+            &work_dir,
             staging_id,
-            production_id,
-            status: status.to_string(),
-        });
+            args,
+        )
+        .with_context(|| format!("promoting {}", slug(staging_id)))?;
+        done.push(one);
     }
     Ok(done)
+}
+
+/// Promote one staging simulation, or finish an earlier run's promotion of
+/// it: rows, iRODS collection, previews, mmCIFs, then the mark on staging
+/// that says it is done
+fn promote_one(
+    staging: &mut PgConnection,
+    production: &mut PgConnection,
+    script_dir: &Path,
+    uv: &Path,
+    work_dir: &Path,
+    staging_id: i64,
+    args: &PromoteArgs,
+) -> Result<Promoted> {
+    let old = slug(staging_id);
+    let rows = StagingRows::load(staging, staging_id)?;
+
+    // Done already: the mark is the last thing a promotion writes
+    match ops::get_promoted_to(staging, staging_id) {
+        Ok(Some(id)) => {
+            ops::get_simulation(production, id).with_context(|| {
+                format!(
+                    "{old} is marked promoted to {}, which production lacks",
+                    slug(id)
+                )
+            })?;
+            info!("{old}: promoted to {} already", slug(id));
+            return Ok(Promoted::new(staging_id, id, "already"));
+        }
+        Ok(None) => {}
+        // Before md-repo-app 0316 is deployed on staging there is no mark:
+        // a dry run can still look, a real run cannot finish
+        Err(e) if args.dry_run => {
+            warn!("{old}: cannot read the promoted-to mark ({e})")
+        }
+        Err(e) => {
+            return Err(anyhow!(e)).context(
+                "staging has no md_simulation.promoted_to_production_id (md-repo-app 0316)",
+            );
+        }
+    }
+    rows.check()?;
+
+    // Rows
+    let (new_id, mut status) = match find_promoted(production, &rows.sim)? {
+        Some(id) => {
+            info!("{old}: production {} has its rows already", slug(id));
+            (id, "resumed")
+        }
+        None if args.dry_run => {
+            info!("{old}: would copy {}", rows.summary());
+            // No production id yet: the file steps below check staging's
+            // side under a stand-in id
+            (0, "planned")
+        }
+        None => {
+            let id = copy_rows(production, &rows, args.public)?;
+            info!("{old}: copied {} to {}", rows.summary(), slug(id));
+            (id, "promoted")
+        }
+    };
+
+    // Related group
+    if new_id != 0 {
+        copy_group(staging, production, staging_id, new_id, args.dry_run)?;
+    }
+
+    // Files
+    let irods = promote_files::move_irods(staging_id, new_id, args.dry_run)?;
+    promote_files::move_previews(script_dir, uv, staging_id, new_id, args.dry_run)?;
+    if irods == promote_files::Step::Planned {
+        // Not moved: check staging's mmCIFs would rewrite
+        promote_files::rewrite_mmcifs(
+            None,
+            &promote_files::mmcifs(&rows.processed_files),
+            &promote_files::irods_collection("staging", staging_id),
+            work_dir,
+            staging_id,
+            new_id,
+            true,
+        )?;
+    } else {
+        let files = ops::list_processed_files(
+            production,
+            None,
+            Some(new_id),
+            true,
+            None,
+            None,
+        )?
+        .1;
+        promote_files::rewrite_mmcifs(
+            Some(production),
+            &promote_files::mmcifs(&files),
+            &promote_files::irods_collection("prod", new_id),
+            work_dir,
+            staging_id,
+            new_id,
+            args.dry_run,
+        )?;
+    }
+
+    // Done: mark staging
+    if args.dry_run {
+        status = if new_id == 0 { "planned" } else { "resumable" };
+    } else {
+        ops::set_promoted_to(staging, staging_id, new_id)?;
+        info!("{old}: marked promoted to {}", slug(new_id));
+    }
+    Ok(Promoted::new(staging_id, new_id, status))
 }
 
 // --------------------------------------------------
@@ -613,6 +731,87 @@ fn copy_rows_in(
     }
 
     Ok(new_id)
+}
+
+// --------------------------------------------------
+/// Put production `new_id` in the production group matching staging
+/// `staging_id`'s related group (#157). That is the group of a groupmate
+/// promoted before it (found through staging's promoted-to marks), else the
+/// group with the same topology MD5 where the staging group has one, else a
+/// new group. A simulation already in a production group stays in it.
+/// Returns the production group's id, if there is one.
+pub fn copy_group(
+    staging: &mut PgConnection,
+    prod: &mut PgConnection,
+    staging_id: i64,
+    new_id: i64,
+    dry_run: bool,
+) -> Result<Option<i64>> {
+    let Some(group) = ops::find_related_group(staging, staging_id)? else {
+        return Ok(None);
+    };
+    if let Some(have) = ops::find_related_group(prod, new_id)? {
+        return Ok(Some(have.id));
+    }
+
+    let mut target = None;
+    for mate in ops::list_related_simulation_ids(staging, group.id)? {
+        if mate == staging_id {
+            continue;
+        }
+        if let Some(promoted) = ops::get_promoted_to(staging, mate)?
+            && let Some(g) = ops::find_related_group(prod, promoted)?
+        {
+            target = Some(g.id);
+            break;
+        }
+    }
+    if target.is_none()
+        && let Some(md5) = &group.topology_md5
+    {
+        target = ops::find_related_group_by_topology(prod, md5)?.map(|g| g.id);
+    }
+
+    let what = match target {
+        Some(id) => format!("production group {id}"),
+        None => "a new production group".to_string(),
+    };
+    if dry_run {
+        info!(
+            "{}: would join {what} (staging group {})",
+            slug(staging_id),
+            group.id
+        );
+        return Ok(target);
+    }
+    let group_id = prod.transaction(|conn| -> Result<i64> {
+        let id = match target {
+            Some(id) => id,
+            None => {
+                ops::insert_related_group(
+                    conn,
+                    NewRelatedGroup {
+                        topology_md5: group.topology_md5.clone(),
+                    },
+                )?
+                .id
+            }
+        };
+        ops::add_related_simulation(
+            conn,
+            NewRelatedSimulation {
+                group_id: id,
+                simulation_id: new_id,
+            },
+        )?;
+        Ok(id)
+    })?;
+    info!(
+        "{}: joined {what} {group_id} (staging group {})",
+        slug(staging_id),
+        group.id
+    );
+    Ok(Some(group_id))
 }
 
 // --------------------------------------------------

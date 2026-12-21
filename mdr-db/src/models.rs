@@ -488,6 +488,31 @@ pub struct ProcessedFileUpdate {
     pub md5_hash: Option<Option<String>>,
 }
 
+// ── md_related_group / md_related_simulation ──────────────────────────────────
+
+/// Simulations of one system, shown together (md-repo-app 0311). A
+/// simulation is in at most one group.
+#[derive(Debug, Queryable, Selectable, Identifiable, Serialize, Deserialize)]
+#[diesel(table_name = md_related_group)]
+pub struct RelatedGroup {
+    pub id: i64,
+    pub topology_md5: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Insertable)]
+#[diesel(table_name = md_related_group)]
+pub struct NewRelatedGroup {
+    pub topology_md5: Option<String>,
+}
+
+#[derive(Debug, Insertable)]
+#[diesel(table_name = md_related_simulation)]
+pub struct NewRelatedSimulation {
+    pub group_id: i64,
+    pub simulation_id: i64,
+}
+
 // ── md_replicate ──────────────────────────────────────────────────────────────
 
 #[derive(
