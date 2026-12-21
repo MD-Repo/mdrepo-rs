@@ -788,6 +788,11 @@ pub struct ProcessedTrajectory {
     pub source_has_time_axis: Option<bool>,
     pub is_coarse_grained: bool,
 
+    /// mdrepo-rs#141: why full.pdb and minimal.pdb were set aside and are
+    /// not published (`process::set_aside_unfit_pdbs`), or None when they
+    /// are
+    pub pdbs_unpublished: Option<String>,
+
     /// For the submitter: what this replicate's processing could not do
     /// and left as it was, e.g. a `.psf` whose elements could not be read.
     pub warnings: Vec<String>,

@@ -959,7 +959,12 @@ pub struct Blob {
 /// residue whose writer split one atom off under another number (1mf4's
 /// `O.co`, residue 12 beside residue 120) is still read whole.
 pub fn find_blobs(text: &str, expected: &Formula) -> Result<Vec<Blob>> {
-    let structure = Structure::read(text)?;
+    Ok(find_blobs_of(&atoms::read_pdb(text)?, expected))
+}
+
+/// [`find_blobs`] on a structure's atoms (the topology's tables, mdrepo-rs#141)
+pub fn find_blobs_of(atoms: &atoms::Structure, expected: &Formula) -> Vec<Blob> {
+    let structure = Structure::of(atoms);
     let mut blobs = vec![];
     let mut i = 0;
     let res = &structure.residues;
@@ -989,7 +994,7 @@ pub fn find_blobs(text: &str, expected: &Formula) -> Result<Vec<Blob>> {
         }
         i = j;
     }
-    Ok(blobs)
+    blobs
 }
 
 // --------------------------------------------------

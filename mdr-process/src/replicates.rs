@@ -34,6 +34,7 @@
 //! files) is not used: the simulation's metadata stands.
 
 use crate::{
+    mmcif_writer::MmcifAtoms,
     process::{self, CPPTRAJ_ENV},
     psf_elements, psf_writer, reprocess,
     ticket::dsn_for,
@@ -376,11 +377,25 @@ pub struct TopologyGraph {
 }
 
 fn topology_graph(trajectory: &ProcessedTrajectory) -> Result<TopologyGraph> {
-    let pdb = fs::read_to_string(&trajectory.full_pdb)?;
-    let atoms = psf_writer::read_pdb(&pdb)?
-        .into_iter()
-        .map(|a| [a.name, a.resname, a.segid, a.element])
-        .collect();
+    // mdrepo-rs#141: with its pdbs set aside (they cannot hold the
+    // coordinates), a replicate's atoms are the topology's table
+    let atoms = if trajectory.pdbs_unpublished.is_some() {
+        let dir = Path::new(&trajectory.directory_name);
+        let (atoms, _) =
+            MmcifAtoms::for_dir(dir, &trajectory.full_pdb, &trajectory.min_pdb)?;
+        atoms
+            .full
+            .atoms
+            .into_iter()
+            .map(|a| [a.name, a.resname, a.chain, a.element])
+            .collect()
+    } else {
+        let pdb = fs::read_to_string(&trajectory.full_pdb)?;
+        psf_writer::read_pdb(&pdb)?
+            .into_iter()
+            .map(|a| [a.name, a.resname, a.segid, a.element])
+            .collect()
+    };
     let bonds = match &trajectory.full_psf {
         Some(psf) => {
             let text = fs::read_to_string(psf)?;
