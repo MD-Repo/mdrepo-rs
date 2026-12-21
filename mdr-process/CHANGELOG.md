@@ -22,7 +22,8 @@ Bump the version in `mdr-process/Cargo.toml` in the same PR as the change:
   within the zone) and preview directory (`mv` on the media host), writes
   the new id into `full.mmcif` and `minimal.mmcif` and their rows' md5 and
   size, and finally sets `promoted_to_production_id` on the staging row.
-  Owner `mdrepo_admin`; private unless `--public`; only finished agent
+  Owner `mdrepo_admin`; private unless `--public`, which is applied only
+  after the file steps; only finished agent
   imports. Each step tells from the systems whether it has run, so a rerun
   finishes a promotion that stopped. `--dry-run` reads both servers, iRODS
   and the media host, and checks the mmCIFs would rewrite, changing

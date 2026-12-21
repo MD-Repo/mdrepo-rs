@@ -645,7 +645,8 @@ pub struct PromoteArgs {
     )]
     pub simulation_ids: Vec<i64>,
 
-    /// Make the production simulations public; they are private without it
+    /// Make the production simulations public, once their files are in
+    /// place; they are private without it
     #[arg(long)]
     pub public: bool,
 
