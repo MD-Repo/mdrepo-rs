@@ -3195,6 +3195,19 @@ fn structure_chains(
 }
 
 // --------------------------------------------------
+/// The structure `mol_id.py` finds the ligands in: minimal.pdb, or the
+/// working minimal.mmcif when the pdbs were set aside because they cannot
+/// hold the coordinates (mdrepo-rs#141; mol_id.py reads an mmCIF from
+/// simulation-processing#104, with gemmi)
+fn ligand_structure(example: &ProcessedTrajectory) -> PathBuf {
+    if example.pdbs_unpublished.is_some() {
+        Path::new(&example.directory_name).join("minimal.mmcif")
+    } else {
+        example.min_pdb.clone()
+    }
+}
+
+// --------------------------------------------------
 /// The full system's atoms: from the topology's tables when
 /// `MmcifAtoms::for_dir` takes them (they agree with the pdbs, or the pdbs
 /// were set aside: mdrepo-rs#141), else from `full_pdb`
@@ -3260,24 +3273,9 @@ pub fn make_import_json(
     let (inferred_ligands, inferred_peptides, ligand_notes) = if all_sequences {
         debug!("Every declared ligand is a sequence; not inferring ligands");
         (vec![], vec![], vec![])
-    } else if args.example_trajectory.pdbs_unpublished.is_some() {
-        // mdrepo-rs#141: mol_id.py reads minimal.pdb, which was set aside
-        // because it cannot hold the coordinates. Reading the mmCIF instead
-        // is part of simulation-processing#53.
-        warn!("Ligands not inferred: minimal.pdb was set aside");
-        (
-            vec![],
-            vec![],
-            vec![
-                "The ligands were not identified from the structure: that step \
-                 still reads a PDB file, and this simulation's coordinates do not \
-                 fit one."
-                    .to_string(),
-            ],
-        )
     } else {
         get_inferred_ligands(
-            &args.example_trajectory.min_pdb,
+            &ligand_structure(args.example_trajectory),
             args.processed_dir,
             args.script_dir,
             args.uv,
@@ -7073,6 +7071,17 @@ END
             got.contains(&("Minimal topology".to_string(), "minimal.psf".to_string()))
         );
         Ok(())
+    }
+
+    /// mdrepo-rs#141: mol_id.py reads minimal.pdb, or the working mmCIF
+    /// when the pdbs were set aside
+    #[test]
+    fn ligands_are_found_in_the_mmcif_when_the_pdbs_were_set_aside() {
+        let rep = Path::new("/x/rep_1");
+        let mut traj = fake_trajectory(rep, "run.xtc");
+        assert_eq!(ligand_structure(&traj), rep.join("minimal.pdb"));
+        traj.pdbs_unpublished = Some("too wide".into());
+        assert_eq!(ligand_structure(&traj), rep.join("minimal.mmcif"));
     }
 
     /// mdrepo-rs#141: set-aside pdbs are not listed, so they get no

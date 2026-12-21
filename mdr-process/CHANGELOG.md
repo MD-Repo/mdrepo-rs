@@ -38,9 +38,11 @@ Bump the version in `mdr-process/Cargo.toml` in the same PR as the change:
 - The replicate topology comparison and the matching of declared sequence
   ligands to molecules (`sequence::find_blobs_of`) read the tables when the
   PDBs were set aside.
-- Ligand inference (`mol_id.py`, which reads minimal.pdb) is skipped for a
-  simulation whose PDBs were set aside, with a note to the submitter;
-  reading the mmCIF there is part of simulation-processing#53.
+- For a simulation whose PDBs were set aside, ligand inference
+  (`mol_id.py`) reads the working minimal.mmcif. That needs a
+  simulation-processing whose mol_id.py reads an mmCIF (gemmi, and ligands
+  past 9999.999 A); with an older one no ligand is found. Every other
+  simulation still gives it minimal.pdb.
 - A re-run that finds the outputs converted accepts set-aside PDBs.
 
 ## 0.60.0 (unreleased)
