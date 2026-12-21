@@ -383,7 +383,7 @@ fn copies_the_simulation_and_its_rows_under_a_new_id() {
     let sid = seed_staging(stg, "t01");
     let rows = load(stg, sid);
 
-    let pid = promote::copy_rows(prod, &rows, false).unwrap();
+    let pid = promote::copy_rows(prod, &rows).unwrap();
     let got = StagingRows::load(prod, pid).unwrap();
     let (s, p) = (&rows.sim, &got.sim);
 
@@ -533,7 +533,9 @@ fn public_only_when_asked() {
     conns_or_skip!(_guard, stg, prod);
     seed_admin(prod);
     let sid = seed_staging(stg, "t02");
-    let pid = promote::copy_rows(prod, &load(stg, sid), true).unwrap();
+    let pid = promote::copy_rows(prod, &load(stg, sid)).unwrap();
+    assert!(!ops::get_simulation(prod, pid).unwrap().is_public);
+    promote::publish(prod, pid).unwrap();
     assert!(ops::get_simulation(prod, pid).unwrap().is_public);
 }
 
@@ -565,7 +567,7 @@ fn reuses_production_shared_rows_and_leaves_them_as_they_are() {
         .unwrap()
         .id;
 
-    let pid = promote::copy_rows(prod, &load(stg, sid), false).unwrap();
+    let pid = promote::copy_rows(prod, &load(stg, sid)).unwrap();
     let got = StagingRows::load(prod, pid).unwrap();
 
     assert_eq!(got.sim.pdb_id, Some(pdb));
@@ -595,7 +597,7 @@ fn a_rerun_finds_the_earlier_copy() {
     let sid = seed_staging(stg, "t04");
     let rows = load(stg, sid);
     assert_eq!(promote::find_promoted(prod, &rows.sim).unwrap(), None);
-    let pid = promote::copy_rows(prod, &rows, false).unwrap();
+    let pid = promote::copy_rows(prod, &rows).unwrap();
     assert_eq!(promote::find_promoted(prod, &rows.sim).unwrap(), Some(pid));
 }
 
@@ -626,7 +628,7 @@ fn a_failed_copy_leaves_nothing_on_production() {
     // A ligand naming a chain the simulation does not have fails late,
     // after the simulation, its files and its chain are written
     rows.ligands[1].chain_id = Some(-1);
-    assert!(promote::copy_rows(prod, &rows, false).is_err());
+    assert!(promote::copy_rows(prod, &rows).is_err());
     assert_eq!(promote::find_promoted(prod, &rows.sim).unwrap(), None);
     let hash = rows.sim.unique_file_hash_string.unwrap();
     assert_eq!(ops::find_simulation_id_by_hash(prod, &hash).unwrap(), None);
@@ -637,7 +639,7 @@ fn a_failed_copy_leaves_nothing_on_production() {
 fn no_admin_on_production_is_an_error() {
     conns_or_skip!(_guard, stg, prod);
     let sid = seed_staging(stg, "t07");
-    let err = promote::copy_rows(prod, &load(stg, sid), false)
+    let err = promote::copy_rows(prod, &load(stg, sid))
         .unwrap_err()
         .to_string();
     assert!(err.contains("mdrepo_admin"), "{err}");
@@ -746,14 +748,14 @@ fn groupmates_share_one_production_group() {
     put_in_group(stg, group, b);
 
     // Not in a group: nothing
-    let p_lone = promote::copy_rows(prod, &load(stg, lone), false).unwrap();
+    let p_lone = promote::copy_rows(prod, &load(stg, lone)).unwrap();
     assert_eq!(
         promote::copy_group(stg, prod, lone, p_lone, false).unwrap(),
         None
     );
 
     // The first of a group gets a new production group...
-    let pa = promote::copy_rows(prod, &load(stg, a), false).unwrap();
+    let pa = promote::copy_rows(prod, &load(stg, a)).unwrap();
     assert_eq!(promote::copy_group(stg, prod, a, pa, true).unwrap(), None);
     assert_eq!(
         ops::find_related_group(prod, pa).unwrap().map(|g| g.id),
@@ -770,7 +772,7 @@ fn groupmates_share_one_production_group() {
 
     // The next joins it once the first is marked promoted
     ops::set_promoted_to(stg, a, pa).unwrap();
-    let pb = promote::copy_rows(prod, &load(stg, b), false).unwrap();
+    let pb = promote::copy_rows(prod, &load(stg, b)).unwrap();
     assert_eq!(
         promote::copy_group(stg, prod, b, pb, true).unwrap(),
         Some(ga)
@@ -808,7 +810,7 @@ fn a_group_with_a_topology_md5_is_found_by_it() {
     )
     .unwrap()
     .id;
-    let pid = promote::copy_rows(prod, &load(stg, sid), false).unwrap();
+    let pid = promote::copy_rows(prod, &load(stg, sid)).unwrap();
     assert_eq!(
         promote::copy_group(stg, prod, sid, pid, false).unwrap(),
         Some(theirs)

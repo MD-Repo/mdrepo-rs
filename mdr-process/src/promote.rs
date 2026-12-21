@@ -74,7 +74,7 @@ pub const SIMULATION_COLUMNS: &[&str] = &[
     "water_density",
     "water_type",
     // Production's own: a new id, production's software, PDB entry and
-    // mdrepo_admin; public with --public
+    // mdrepo_admin; public with --public, after the file steps
     "id",
     "software_id",
     "pdb_id",
@@ -199,7 +199,7 @@ fn promote_one(
             (0, "planned")
         }
         None => {
-            let id = copy_rows(production, &rows, args.public)?;
+            let id = copy_rows(production, &rows)?;
             info!("{old}: copied {} to {}", rows.summary(), slug(id));
             (id, "promoted")
         }
@@ -243,6 +243,14 @@ fn promote_one(
             new_id,
             args.dry_run,
         )?;
+    }
+
+    // Public only now that its files are in place, so a run that stops
+    // before this leaves nothing public with files missing; a rerun with
+    // --public gets here too
+    if args.public && !args.dry_run {
+        publish(production, new_id)?;
+        info!("{old}: made {} public", slug(new_id));
     }
 
     // Done: mark staging
@@ -502,20 +510,27 @@ pub fn find_promoted(
 
 // --------------------------------------------------
 /// Write `rows` to production in one transaction, returning the new
-/// simulation's id
-pub fn copy_rows(
-    prod: &mut PgConnection,
-    rows: &StagingRows,
-    public: bool,
-) -> Result<i64> {
-    prod.transaction(|conn| copy_rows_in(conn, rows, public))
+/// simulation's id. The simulation is private: [`publish`] makes it public
+/// once its files are in place.
+pub fn copy_rows(prod: &mut PgConnection, rows: &StagingRows) -> Result<i64> {
+    prod.transaction(|conn| copy_rows_in(conn, rows))
 }
 
-fn copy_rows_in(
-    conn: &mut PgConnection,
-    rows: &StagingRows,
-    public: bool,
-) -> Result<i64> {
+/// Make production `id` public, for `--public`, once everything else of its
+/// promotion is done
+pub fn publish(prod: &mut PgConnection, id: i64) -> Result<()> {
+    ops::update_simulation(
+        prod,
+        id,
+        SimulationUpdate {
+            is_public: Some(true),
+            ..Default::default()
+        },
+    )?;
+    Ok(())
+}
+
+fn copy_rows_in(conn: &mut PgConnection, rows: &StagingRows) -> Result<i64> {
     let s = &rows.sim;
 
     let contributor_id = ops::find_user_id_by_username(conn, ADMIN_USERNAME)?
@@ -565,7 +580,8 @@ fn copy_rows_in(
             temperature: s.temperature,
             is_placeholder: false,
             is_deprecated: false,
-            is_public: public,
+            // Public only once the files are in place (publish)
+            is_public: false,
             protonation_method: s.protonation_method.clone(),
             alias: s.alias.clone(),
             pdb_id,
