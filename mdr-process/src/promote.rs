@@ -217,6 +217,7 @@ fn promote_one(
         // Not moved: check staging's mmCIFs would rewrite
         promote_files::rewrite_mmcifs(
             None,
+            None,
             &promote_files::mmcifs(&rows.processed_files),
             &promote_files::irods_collection("staging", staging_id),
             work_dir,
@@ -236,6 +237,7 @@ fn promote_one(
         .1;
         promote_files::rewrite_mmcifs(
             Some(production),
+            Some((script_dir, uv)),
             &promote_files::mmcifs(&files),
             &promote_files::irods_collection("prod", new_id),
             work_dir,

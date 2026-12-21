@@ -18,12 +18,14 @@
 //!   header (`data_`, `_entry.id`, and `entry_id` under `_struct`, `_cell`
 //!   and `_symmetry`). Fetched, rewritten, put back, and their md5 and size
 //!   updated on the production row. A file already carrying the new id is
-//!   not rewritten; its row is brought up to date.
+//!   not rewritten; its row is brought up to date. `minimal.mmcif` is also
+//!   on the media host (`push_sim_files.py`'s `MEDIA_FILES`), so the
+//!   rewritten file replaces the copy in the moved preview directory too.
 
 use crate::promote::slug;
 use anyhow::{Result, anyhow, bail};
 use libmdrepo::common::get_md5;
-use log::{debug, info};
+use log::{debug, info, warn};
 use mdr_db::{
     models::{ProcessedFile, ProcessedFileUpdate},
     ops,
@@ -139,7 +141,9 @@ fn gocmd(args: &[&str]) -> Result<String> {
 /// `.env` (`MEDIA_HOST`, `MEDIA_PORT`, `MEDIA_USER`, `MEDIA_PASSWORD`), as
 /// `push_sim_files.py` connects. `argv`: `state OLD NEW` prints whether
 /// staging's and production's preview directories exist; `move OLD NEW`
-/// renames the one to the other, refusing to overwrite.
+/// renames the one to the other, refusing to overwrite; `put-mmcif OLD NEW
+/// LOCAL` replaces production's `minimal.mmcif` with the local file, through
+/// a temporary name, and prints `absent` if production has none.
 const MEDIA_PY: &str = r#"
 import re, sys, fabric
 from dotenv import dotenv_values
@@ -156,6 +160,14 @@ if action == "state":
     print(" ".join(r.stdout.split()))
 elif action == "move":
     c.run(f'test -d {src} && test ! -e {dst} && mv -T {src} {dst}', hide=True)
+elif action == "put-mmcif":
+    target = f"{dst}/minimal.mmcif"
+    if c.run(f'test -f {target}', warn=True, hide=True).ok:
+        c.put(sys.argv[4], remote=f"{target}.promote")
+        c.run(f'mv -f {target}.promote {target}', hide=True)
+        print("put")
+    else:
+        print("absent")
 else:
     sys.exit(f"unknown action {action}")
 "#;
@@ -289,10 +301,14 @@ pub fn mmcifs(files: &[ProcessedFile]) -> Vec<&ProcessedFile> {
 /// Write `new`'s id into the processed mmCIFs `files` (rows of either
 /// server), which carry `old`'s, read from and put back into `collection`.
 /// With `prod`, each row's md5 and size are updated after the file is put
-/// back, so `files` must then be production's rows. A dry run only checks
-/// that each file can be rewritten.
+/// back, so `files` must then be production's rows. With `media_host`
+/// (simulation-processing's directory and `uv`), the rewritten
+/// `minimal.mmcif` also replaces the copy in production's preview
+/// directory. A dry run only checks that each file can be rewritten.
+#[allow(clippy::too_many_arguments)]
 pub fn rewrite_mmcifs(
     mut prod: Option<&mut diesel::PgConnection>,
+    media_host: Option<(&Path, &Path)>,
     files: &[&ProcessedFile],
     collection: &str,
     work_dir: &Path,
@@ -341,12 +357,15 @@ pub fn rewrite_mmcifs(
                     &irods_path,
                 ])?;
                 update_row(conn, f.id, &local)?;
+                put_media_mmcif(media_host, rel, &local, &o, &n)?;
                 Step::Done
             }
             (MmcifId::AlreadyNew, Some(conn)) => {
                 // Put back by an earlier run, which may have stopped before
                 // the row was updated
                 update_row(conn, f.id, &local)?;
+                // ...or before the media host's copy was replaced
+                put_media_mmcif(media_host, rel, &local, &o, &n)?;
                 Step::Already
             }
             (_, None) => bail!("rewriting {rel} needs the production database"),
@@ -356,6 +375,36 @@ pub fn rewrite_mmcifs(
         fs::remove_file(&local)?;
     }
     Ok(done)
+}
+
+/// Replace production `new`'s `minimal.mmcif` on the media host with
+/// `local`, the rewritten file, when `rel` is the minimal mmCIF. Idempotent,
+/// so a rerun that finds the iRODS copy rewritten already does it again.
+fn put_media_mmcif(
+    media_host: Option<(&Path, &Path)>,
+    rel: &str,
+    local: &Path,
+    old: &str,
+    new: &str,
+) -> Result<()> {
+    let Some((script_dir, uv)) = media_host else {
+        return Ok(());
+    };
+    if Path::new(rel).file_name().and_then(|n| n.to_str()) != Some("minimal.mmcif") {
+        return Ok(());
+    }
+    match media(
+        script_dir,
+        uv,
+        &["put-mmcif", old, new, &local.to_string_lossy()],
+    )?
+    .as_str()
+    {
+        "put" => info!("{old} -> {new}: media host minimal.mmcif replaced"),
+        "absent" => warn!("{old} -> {new}: no minimal.mmcif on the media host"),
+        other => bail!("media host put-mmcif for {new}: '{other}'"),
+    }
+    Ok(())
 }
 
 fn update_row(

@@ -30,7 +30,8 @@ Bump the version in `mdr-process/Cargo.toml` in the same PR as the change:
   nothing. Prints `[{staging_id, production_id, status}]` on stdout; the log
   goes to stderr. Needs `STAGING_DSN`, `PRODUCTION_DSN`, `SCRIPT_DIR` (for
   the media host's credentials), `gocmd` and `uv`, and md-repo-app 0316 on
-  staging.
+  staging. The rewritten `minimal.mmcif` also replaces the media host's copy
+  in the moved preview directory.
 
 ## 0.59.0 (unreleased)
 
