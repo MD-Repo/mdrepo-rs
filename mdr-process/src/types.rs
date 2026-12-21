@@ -93,6 +93,14 @@ pub enum Command {
     /// Reprocess an existing simulation
     Reprocess(ReprocessArgs),
 
+    /// Publish staging simulations on production under new ids: copy their
+    /// rows, move their iRODS collection and previews, write the new id
+    /// into their mmCIFs and mark them promoted on staging
+    /// (MD-Repo/mdrepo-agent#138). Rerun to finish one that stopped half
+    /// way. Prints the staging-to-production id mapping as JSON on stdout;
+    /// the log goes to stderr
+    Promote(PromoteArgs),
+
     /// Use ticket ID to download and process
     Ticket(TicketArgs),
 
@@ -624,6 +632,37 @@ pub struct ReprocessArgs {
     /// Streams python-irodsclient may open for a single `put`
     #[arg(long, value_name = "N", default_value_t = DEFAULT_PUSH_TRANSFER_THREADS)]
     pub transfer_threads: usize,
+}
+
+// --------------------------------------------------
+#[derive(Debug, Parser)]
+pub struct PromoteArgs {
+    /// Staging simulation ids, e.g. 4934 or MDR00004934
+    #[arg(
+        value_name = "SIM_ID",
+        required = true,
+        value_parser = crate::promote::parse_simulation_id
+    )]
+    pub simulation_ids: Vec<i64>,
+
+    /// Make the production simulations public, once their files are in
+    /// place; they are private without it
+    #[arg(long)]
+    pub public: bool,
+
+    /// Read staging and production and say what would be done; change
+    /// nothing
+    #[arg(short, long)]
+    pub dry_run: bool,
+
+    /// simulation-processing's python directory, whose `.env` reaches the
+    /// media host [default: $SCRIPT_DIR]
+    #[arg(short('S'), long, value_name = "SCRIPT_DIR")]
+    pub script_dir: Option<PathBuf>,
+
+    /// Where the mmCIFs are rewritten [default: the system temp directory]
+    #[arg(short, long, value_name = "WORK_DIR")]
+    pub work_dir: Option<PathBuf>,
 }
 
 // --------------------------------------------------

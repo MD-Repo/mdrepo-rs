@@ -47,7 +47,7 @@ use std::{
 /// Uploads made under this ORCID are attributed to the fixed `mdrepo_admin`
 /// account rather than a specific contributor.
 pub const ADMIN_ORCID: &str = "0000-0000-0000-0000";
-const ADMIN_USERNAME: &str = "mdrepo_admin";
+pub(crate) const ADMIN_USERNAME: &str = "mdrepo_admin";
 
 /// Solute names the frontend expects in their ionic form. Chloride is an anion:
 /// the script's table said `Cl+`, which is why we diverge from it here.
