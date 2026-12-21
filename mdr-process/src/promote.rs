@@ -490,6 +490,24 @@ pub fn find_promoted(
     prod: &mut PgConnection,
     staging: &Simulation,
 ) -> Result<Option<i64>> {
+    match production_copy(prod, staging)? {
+        None => Ok(None),
+        Some((id, true)) => Ok(Some(id)),
+        Some((id, false)) => bail!(
+            "production {} already has the files of staging {} but is not a \
+             promotion of it (its creation date or alias differs)",
+            slug(id),
+            slug(staging.id)
+        ),
+    }
+}
+
+/// The production simulation with `staging`'s files, if there is one, and
+/// whether it is a promotion of it (the same `creation_date` and alias)
+fn production_copy(
+    prod: &mut PgConnection,
+    staging: &Simulation,
+) -> Result<Option<(i64, bool)>> {
     let Some(hash) = &staging.unique_file_hash_string else {
         return Ok(None);
     };
@@ -497,15 +515,9 @@ pub fn find_promoted(
         return Ok(None);
     };
     let found = ops::get_simulation(prod, id)?;
-    if found.creation_date != staging.creation_date || found.alias != staging.alias {
-        bail!(
-            "production {} already has the files of staging {} but is not a \
-             promotion of it (its creation date or alias differs)",
-            slug(id),
-            slug(staging.id)
-        );
-    }
-    Ok(Some(id))
+    let same =
+        found.creation_date == staging.creation_date && found.alias == staging.alias;
+    Ok(Some((id, same)))
 }
 
 // --------------------------------------------------
@@ -752,7 +764,9 @@ fn copy_rows_in(conn: &mut PgConnection, rows: &StagingRows) -> Result<i64> {
 // --------------------------------------------------
 /// Put production `new_id` in the production group matching staging
 /// `staging_id`'s related group (#157). That is the group of a groupmate
-/// promoted before it (found through staging's promoted-to marks), else the
+/// promoted before it (found through staging's promoted-to marks, or, for a
+/// groupmate whose promotion stopped before its mark, through its rows on
+/// production, as [`find_promoted`] finds them), else the
 /// group with the same topology MD5 where the staging group has one, else a
 /// new group. A simulation already in a production group stays in it.
 /// Returns the production group's id, if there is one.
@@ -775,7 +789,18 @@ pub fn copy_group(
         if mate == staging_id {
             continue;
         }
-        if let Some(promoted) = ops::get_promoted_to(staging, mate)?
+        let promoted = match ops::get_promoted_to(staging, mate)? {
+            Some(id) => Some(id),
+            // Its promotion may have stopped after its rows and group but
+            // before its mark: its copy on production says where it went
+            None => {
+                match production_copy(prod, &ops::get_simulation(staging, mate)?)? {
+                    Some((id, true)) => Some(id),
+                    _ => None,
+                }
+            }
+        };
+        if let Some(promoted) = promoted
             && let Some(g) = ops::find_related_group(prod, promoted)?
         {
             target = Some(g.id);

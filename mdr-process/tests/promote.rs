@@ -788,6 +788,36 @@ fn groupmates_share_one_production_group() {
 }
 
 #[test]
+fn a_groupmate_stopped_before_its_mark_is_found_by_its_rows() {
+    conns_or_skip!(_guard, stg, prod);
+    seed_admin(prod);
+    let (a, b) = (seed_staging(stg, "t14"), seed_staging(stg, "t15"));
+    let group = ops::insert_related_group(stg, NewRelatedGroup { topology_md5: None })
+        .unwrap()
+        .id;
+    put_in_group(stg, group, a);
+    put_in_group(stg, group, b);
+
+    // A's promotion wrote its rows and group, then stopped before its mark
+    let pa = promote::copy_rows(prod, &load(stg, a)).unwrap();
+    let ga = promote::copy_group(stg, prod, a, pa, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(ops::get_promoted_to(stg, a).unwrap(), None);
+
+    // B still joins A's group rather than starting another
+    let pb = promote::copy_rows(prod, &load(stg, b)).unwrap();
+    assert_eq!(
+        promote::copy_group(stg, prod, b, pb, false).unwrap(),
+        Some(ga)
+    );
+    assert_eq!(
+        ops::list_related_simulation_ids(prod, ga).unwrap(),
+        [pa, pb]
+    );
+}
+
+#[test]
 fn a_group_with_a_topology_md5_is_found_by_it() {
     conns_or_skip!(_guard, stg, prod);
     seed_admin(prod);
