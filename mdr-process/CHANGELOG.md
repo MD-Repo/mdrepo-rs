@@ -11,6 +11,15 @@ Bump the version in `mdr-process/Cargo.toml` in the same PR as the change:
   database or iRODS, or in its command line;
 - **patch** (0.2.0 -> 0.2.1) for everything else.
 
+## 0.62.0 (unreleased)
+
+- **full.gro and minimal.gro are not published.** They get no
+  `md_processed_file` row and no iRODS copy. The mmCIF has the coordinates
+  and box, and the `.psf` has the bonds. Conversion still writes both to the
+  replicate's directory and still fails without them: for a submitted `.cor`
+  or `.rst7`, a missing `.gro` is the only sign that its atom count is not
+  the topology's.
+
 ## 0.61.0 (unreleased)
 
 - **A PDB that cannot hold the coordinates is not published** (#141). gmx
