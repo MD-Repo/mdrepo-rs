@@ -1333,6 +1333,10 @@ pub fn process_trajectory(args: ProcessTrajectoryArgs) -> Result<ProcessedTrajec
         fs::create_dir_all(&trajectory_dir)?;
     }
 
+    // The .gro files are not published, but they stay required: a submitted
+    // structure whose atom count is not the topology's leaves no .gro, and
+    // for a .cor or .rst7 nothing else stops that import (`validate` counts
+    // only a submitted .pdb or mmCIF).
     let full_min_files = &[
         "full.gro",
         "full.pdb",
@@ -1535,10 +1539,8 @@ pub fn process_trajectory(args: ProcessTrajectoryArgs) -> Result<ProcessedTrajec
         write_source_timing(&trajectory_dir, source_has_time_axis)?;
     }
 
-    let full_gro = trajectory_dir.join("full.gro");
     let full_pdb = trajectory_dir.join("full.pdb");
     let full_xtc = trajectory_dir.join("full.xtc");
-    let min_gro = trajectory_dir.join("minimal.gro");
     let min_pdb = trajectory_dir.join("minimal.pdb");
     let min_xtc = trajectory_dir.join("minimal.xtc");
     let sampled_xtc = trajectory_dir.join("sampled.xtc");
@@ -1680,12 +1682,10 @@ pub fn process_trajectory(args: ProcessTrajectoryArgs) -> Result<ProcessedTrajec
         .to_string();
 
     Ok(ProcessedTrajectory {
-        full_gro,
         full_pdb,
         full_psf,
         min_psf,
         full_xtc,
-        min_gro,
         min_pdb,
         min_xtc,
         sampled_xtc,
@@ -3725,16 +3725,14 @@ fn collect_processed_files(
 ) -> Result<Vec<MdFile>> {
     let mut files = vec![];
 
-    // A .gro has coordinates and a box but no bonds, so it is a "GRO
-    // structure" (md-repo-app migration 0298); the .pdb is a "PDB
-    // structure" (migration 0301; was "Processed/Minimal structure").
-    // "topology" is the standard .psf, when it was written (not for
-    // coarse-grained systems).
+    // The .pdb is a "PDB structure" (md-repo-app migration 0301; was
+    // "Processed/Minimal structure"). "topology" is the standard .psf, when
+    // it was written (not for coarse-grained systems). full.gro and
+    // minimal.gro are not published: the mmCIF has the coordinates and box,
+    // the .psf the bonds. They stay in the replicate's directory.
     let mut outputs: Vec<(&str, &PathBuf)> = vec![
-        ("Processed GRO structure", &example_trajectory.full_gro),
         ("Processed PDB structure", &example_trajectory.full_pdb),
         ("Processed trajectory", &example_trajectory.full_xtc),
-        ("Minimal GRO structure", &example_trajectory.min_gro),
         ("Minimal PDB structure", &example_trajectory.min_pdb),
         ("Minimal trajectory", &example_trajectory.min_xtc),
         (
@@ -7017,8 +7015,7 @@ END
         Ok(())
     }
 
-    /// The .gro files are "GRO structure"; "topology" is the standard .psf,
-    /// registered only when it was written.
+    /// "topology" is the standard .psf, registered only when it was written.
     #[test]
     fn processed_file_types_put_the_psf_under_topology() -> Result<()> {
         let dir = tempdir()?;
@@ -7042,24 +7039,12 @@ END
             Ok(collect_processed_files(dir.path(), traj, &[])?
                 .into_iter()
                 .map(|f| (f.file_type, f.name))
-                .filter(|(t, _)| t.contains("topology") || t.contains("GRO"))
+                .filter(|(t, _)| t.contains("topology"))
                 .collect())
         };
 
         let mut traj = fake_trajectory(&rep, "run.xtc");
-        assert_eq!(
-            types(&traj)?,
-            [
-                (
-                    "Processed GRO structure".to_string(),
-                    "full.gro".to_string()
-                ),
-                (
-                    "Minimal GRO structure".to_string(),
-                    "minimal.gro".to_string()
-                ),
-            ]
-        );
+        assert!(types(&traj)?.is_empty());
 
         traj.full_psf = Some(rep.join("full.psf"));
         traj.min_psf = Some(rep.join("minimal.psf"));
@@ -7070,6 +7055,47 @@ END
         assert!(
             got.contains(&("Minimal topology".to_string(), "minimal.psf".to_string()))
         );
+        Ok(())
+    }
+
+    /// The .gro files are in the replicate's directory, but not in the list
+    /// of processed files, so they get no md_processed_file row, no iRODS
+    /// copy and no link in the processed directory
+    #[test]
+    fn gro_files_are_not_published() -> Result<()> {
+        let dir = tempdir()?;
+        let rep = dir.path().join("rep_1");
+        fs::create_dir_all(&rep)?;
+        for name in [
+            "full.gro",
+            "full.pdb",
+            "full.xtc",
+            "minimal.gro",
+            "minimal.pdb",
+            "minimal.xtc",
+            "sampled.xtc",
+            "thumbnail.png",
+        ] {
+            fs::write(rep.join(name), name)?;
+        }
+        let traj = fake_trajectory(&rep, "run.xtc");
+        let files = collect_processed_files(dir.path(), &traj, &[])?;
+        let names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "full.pdb",
+                "full.xtc",
+                "minimal.pdb",
+                "minimal.xtc",
+                "sampled.xtc",
+                "thumbnail.png"
+            ]
+        );
+        assert!(files.iter().all(|f| !f.file_type.contains("GRO")));
+        assert!(!dir.path().join("full.gro").exists());
+        assert!(!dir.path().join("minimal.gro").exists());
+        assert!(rep.join("full.gro").exists(), "still in the work directory");
         Ok(())
     }
 
@@ -7111,14 +7137,7 @@ END
             .collect();
         assert_eq!(
             names,
-            [
-                "full.gro",
-                "full.xtc",
-                "minimal.gro",
-                "minimal.xtc",
-                "sampled.xtc",
-                "thumbnail.png"
-            ]
+            ["full.xtc", "minimal.xtc", "sampled.xtc", "thumbnail.png"]
         );
         assert!(!dir.path().join("full.pdb").exists(), "no link left");
         Ok(())
@@ -7128,12 +7147,10 @@ END
     /// `process_trajectory` builds the real ones.
     fn fake_trajectory(rep_dir: &Path, file_name: &str) -> ProcessedTrajectory {
         ProcessedTrajectory {
-            full_gro: rep_dir.join("full.gro"),
             full_pdb: rep_dir.join("full.pdb"),
             full_psf: None,
             min_psf: None,
             full_xtc: rep_dir.join("full.xtc"),
-            min_gro: rep_dir.join("minimal.gro"),
             min_pdb: rep_dir.join("minimal.pdb"),
             min_xtc: rep_dir.join("minimal.xtc"),
             sampled_xtc: rep_dir.join("sampled.xtc"),
