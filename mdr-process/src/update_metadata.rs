@@ -6,18 +6,20 @@
 //! and the `mdrepo-metadata.toml` uploaded beside its original files, which
 //! `reprocess` reads back. This replaces those two and nothing else.
 //!
-//! Only fields that are text about the simulation, and its alias, may change.
-//! The row's timestep, temperature and declared frame spacing must equal the
-//! new file's, or the command refuses: a file that changes what processing
-//! produced needs `reprocess`. The file must describe this simulation: by its
-//! alias, or, where the row's alias is missing or in an older form, by the
-//! structure and topology it names being among the simulation's uploaded
-//! files, after which the alias is updated too.
+//! Only fields that are text about the simulation and that no processed file
+//! holds may change ([`UPDATABLE`]). The new file is compared, field by field,
+//! with the one uploaded now, and any other difference is refused, naming the
+//! fields: a file for another simulation differs in its file names, IDs,
+//! ligands or contributors, and a file that changes what processing used, or
+//! what a processed file holds, needs `reprocess`. `short_description` is the
+//! title in `full.mmcif` and `minimal.mmcif`, so it is not updatable here. The
+//! alias is not either: `promote` recognizes a promoted simulation by it.
 //!
-//! iRODS is touched once, by one `gocmd put` verified on the server, and only
-//! when the md5 recorded for the uploaded file differs from the new one.
+//! The uploaded file is fetched for the comparison unless the md5 recorded for
+//! it already equals the new file's. iRODS is written once, by one `gocmd put`
+//! verified on the server, and only when the uploaded file differs.
 
-use crate::{ticket::dsn_for, types::UpdateMetadataArgs};
+use crate::{reprocess::irods_fetch, ticket::dsn_for, types::UpdateMetadataArgs};
 use anyhow::{Result, anyhow, bail};
 use diesel::Connection;
 use dotenvy::dotenv;
@@ -30,16 +32,13 @@ use mdr_db::models::{Simulation, SimulationUpdate, UploadedFileUpdate};
 use std::{env, fs, path::Path, process::Command};
 
 /// The metadata fields this command may change: prose and labels the import
-/// copies into the simulation's row verbatim, which no processed file depends
-/// on, and the alias, once the uploaded files have identified the simulation.
+/// copies into the simulation's row verbatim, which no processed file holds.
 pub const UPDATABLE: &[&str] = &[
     "description",
-    "short_description",
     "run_commands",
     "forcefield",
     "forcefield_comments",
     "protonation_method",
-    "alias",
 ];
 
 const META_FILENAME: &str = "mdrepo-metadata.toml";
@@ -76,39 +75,44 @@ pub fn update_metadata(args: &UpdateMetadataArgs) -> Result<()> {
         mdr_db::connect(&url).map_err(|e| anyhow!("Failed to connect: {e}"))?;
     let row = mdr_db::ops::get_simulation(&mut conn, sim_id)
         .map_err(|e| anyhow!("{mdrepo_id}: {e}"))?;
-    let mut refused = mismatches(&row, &new);
-    // A row whose alias is not the file's -- none, from before the alias was
-    // recorded, or an older agent's form of it ("lam-20" for
-    // "local-qipd-.../TI_lam-20") -- is identified by its uploaded files
-    // instead: the structure and topology the file names must be among them,
-    // and an agent import names them after the system.
-    if row.alias != new.alias {
-        for name in [&new.structure_file_name, &new.topology_file_name] {
-            if mdr_db::ops::find_uploaded_file_id(&mut conn, sim_id, name)?.is_none() {
-                refused.push(format!("no uploaded file is named {name:?}"));
-            }
-        }
-    }
-    if !refused.is_empty() {
-        bail!(
-            "{mdrepo_id}: {} describes another simulation, or changes what only \
-            `mdr-process reprocess` may change: {}",
-            args.meta.display(),
-            refused.join("; ")
-        );
-    }
     let file_id = mdr_db::ops::find_uploaded_file_id(&mut conn, sim_id, META_FILENAME)?
         .ok_or_else(|| anyhow!("{mdrepo_id} has no uploaded {META_FILENAME}"))?;
     let uploaded = mdr_db::ops::get_uploaded_file(&mut conn, file_id)?;
+    let irods_path = format!(
+        "/iplant/home/shared/mdrepo/{server}/release/{mdrepo_id}/original/{META_FILENAME}"
+    );
 
-    // The row and the md5 the import recorded for the uploaded file say what
-    // is there, without a round trip to iRODS: a file whose md5 already
-    // matches is not uploaded again.
     let md5 = get_md5(&args.meta)?;
     let size = i64::try_from(fs::metadata(&args.meta)?.len())?;
-    let file_current = uploaded.md5_hash.as_deref() == Some(md5.as_str());
+    let recorded_current = uploaded.md5_hash.as_deref() == Some(md5.as_str());
+
+    // What is uploaded now. When the md5 recorded for it is the new file's,
+    // the new file is that file and nothing needs fetching.
+    let file_current = if recorded_current {
+        true
+    } else {
+        let dir = tempfile::tempdir()?;
+        let local = dir.path().join(META_FILENAME);
+        irods_fetch(Path::new(&irods_path), &local)
+            .map_err(|e| anyhow!("{mdrepo_id}: fetching {irods_path}: {e}"))?;
+        let stored = Meta::from_file(&local).map_err(|e| {
+            anyhow!("{mdrepo_id}: the uploaded {META_FILENAME} does not parse: {e}")
+        })?;
+        let refused = refusals(&stored, &new)?;
+        if !refused.is_empty() {
+            bail!(
+                "{mdrepo_id}: {} describes another simulation, or changes what only \
+                `mdr-process reprocess` may change; it differs from the uploaded \
+                {META_FILENAME} in {}",
+                args.meta.display(),
+                refused.join(", ")
+            );
+        }
+        get_md5(&local)? == md5
+    };
+
     let changed = text_changes(&row, &new);
-    if changed.is_empty() && file_current {
+    if changed.is_empty() && recorded_current {
         info!("{mdrepo_id}: the metadata is already as given; nothing to do");
         return Ok(());
     }
@@ -135,9 +139,6 @@ pub fn update_metadata(args: &UpdateMetadataArgs) -> Result<()> {
     // row is put right by running this again, since the row's md5 is still
     // the old one. One gocmd call: it verifies the checksum on the server.
     if !file_current {
-        let irods_path = format!(
-            "/iplant/home/shared/mdrepo/{server}/release/{mdrepo_id}/original/{META_FILENAME}"
-        );
         irods_put(&args.meta, &irods_path)?;
     }
 
@@ -147,14 +148,10 @@ pub fn update_metadata(args: &UpdateMetadataArgs) -> Result<()> {
             sim_id,
             SimulationUpdate {
                 description: Some(new.description.clone()),
-                short_description: Some(new.short_description.clone()),
                 run_commands: Some(new.run_commands.clone()),
                 forcefield: Some(new.forcefield.clone()),
                 forcefield_comments: Some(new.forcefield_comments.clone()),
                 protonation_method: Some(new.protonation_method.clone()),
-                // Changed only once the uploaded files have shown this is the
-                // simulation the file describes (above).
-                alias: Some(new.alias.clone()),
                 ..Default::default()
             },
         )?;
@@ -177,47 +174,35 @@ pub fn update_metadata(args: &UpdateMetadataArgs) -> Result<()> {
 }
 
 // --------------------------------------------------
-/// Where a metadata file disagrees with a row on what decided its
-/// processing. Which simulation the file describes is checked in
-/// [`update_metadata`]: by the alias, or failing that by the uploaded files.
-pub fn mismatches(row: &Simulation, meta: &Meta) -> Vec<String> {
-    let mut out = vec![];
-    if let Some(fs) = row.integration_timestep_fs
-        && (fs - meta.integration_timestep_fs).abs() > 1e-9
-    {
-        out.push(format!(
-            "integration_timestep_fs is {fs} here, {} in the file",
-            meta.integration_timestep_fs
-        ));
-    }
-    if row.temperature.map(i64::from) != meta.temperature_kelvin.map(i64::from) {
-        out.push(format!(
-            "temperature is {:?} here, {:?} in the file",
-            row.temperature, meta.temperature_kelvin
-        ));
-    }
-    if let (Some(a), Some(b)) = (row.sampling_frequency_ps, meta.sampling_frequency_ps)
-        && (a - b).abs() > 1e-9
-    {
-        out.push(format!(
-            "sampling_frequency_ps is {a} here, {b} in the file"
-        ));
-    }
-    out
+/// The fields outside [`UPDATABLE`] on which the uploaded metadata and the
+/// new file differ, including one present in only one of them. Compared as
+/// parsed, so `1` and `1.0`, or a reordered table, are not differences.
+pub fn refusals(stored: &Meta, new: &Meta) -> Result<Vec<String>> {
+    let (serde_json::Value::Object(a), serde_json::Value::Object(b)) =
+        (serde_json::to_value(stored)?, serde_json::to_value(new)?)
+    else {
+        bail!("metadata did not serialize to a table");
+    };
+    let mut keys: Vec<&String> = a.keys().chain(b.keys()).collect();
+    keys.sort();
+    keys.dedup();
+    Ok(keys
+        .into_iter()
+        .filter(|k| !UPDATABLE.contains(&k.as_str()))
+        .filter(|k| {
+            a.get(*k).filter(|v| !v.is_null()) != b.get(*k).filter(|v| !v.is_null())
+        })
+        .cloned()
+        .collect())
 }
 
 /// The [`UPDATABLE`] fields on which a metadata file and a row differ.
 pub fn text_changes(row: &Simulation, meta: &Meta) -> Vec<&'static str> {
-    let pairs: [(&'static str, Option<&str>, Option<&str>); 7] = [
+    let pairs: [(&'static str, Option<&str>, Option<&str>); 5] = [
         (
             "description",
             row.description.as_deref(),
             meta.description.as_deref(),
-        ),
-        (
-            "short_description",
-            Some(row.short_description.as_str()),
-            Some(meta.short_description.as_str()),
         ),
         (
             "run_commands",
@@ -239,7 +224,6 @@ pub fn text_changes(row: &Simulation, meta: &Meta) -> Vec<&'static str> {
             row.protonation_method.as_deref(),
             meta.protonation_method.as_deref(),
         ),
-        ("alias", row.alias.as_deref(), meta.alias.as_deref()),
     ];
     pairs
         .into_iter()
@@ -328,48 +312,116 @@ description = "sd integrator"
         }
     }
 
+    /// The uploaded file, `TOML` with the old description.
+    fn stored() -> Meta {
+        meta(&TOML.replace("sd integrator", "v-rescale thermostat"))
+    }
+
+    fn meta(toml: &str) -> Meta {
+        toml::from_str(toml).unwrap()
+    }
+
     #[test]
-    fn text_changes_are_found_and_nothing_else_refused() {
-        let meta: Meta = toml::from_str(TOML).unwrap();
-        assert!(mismatches(&row(), &meta).is_empty());
+    fn a_text_change_is_allowed_and_found() {
+        assert!(refusals(&stored(), &meta(TOML)).unwrap().is_empty());
+        assert_eq!(text_changes(&row(), &meta(TOML)), vec!["description"]);
+    }
+
+    #[test]
+    fn the_same_value_written_differently_is_no_difference() {
+        let new = meta(&TOML.replace(
+            "integration_timestep_fs = 1\n",
+            "integration_timestep_fs = 1.0\n",
+        ));
+        assert!(refusals(&stored(), &new).unwrap().is_empty());
+    }
+
+    #[test]
+    fn another_simulations_file_is_refused() {
+        // Another simulation with no alias and the same structure and
+        // topology names still differs in its trajectories and IDs.
+        let other = meta(
+            &TOML
+                .replace("lam-00.xtc", "md.xtc")
+                .replace("forcefield = ", "pdb_id = \"1PEF\"\nforcefield = "),
+        );
         assert_eq!(
-            text_changes(&row(), &meta),
-            vec!["description", "short_description"]
+            refusals(&stored(), &other).unwrap(),
+            vec!["pdb_id", "trajectory_file_names"]
         );
     }
 
     #[test]
-    fn another_simulation_or_a_processing_change_is_refused() {
-        let meta: Meta = toml::from_str(TOML).unwrap();
-        let mut r = row();
-        r.integration_timestep_fs = Some(2.0);
-        r.temperature = Some(310);
+    fn a_missing_alias_is_refused() {
+        let new = meta(&TOML.replace("alias = \"local-qipd-2o7k01/TI_lam-00\"\n", ""));
+        assert_eq!(refusals(&stored(), &new).unwrap(), vec!["alias"]);
+    }
+
+    #[test]
+    fn a_changed_alias_is_refused() {
+        let new = meta(&TOML.replace("TI_lam-00\"", "TI_lam-05\""));
+        assert_eq!(refusals(&stored(), &new).unwrap(), vec!["alias"]);
+    }
+
+    #[test]
+    fn other_fields_are_refused() {
+        let new = meta(
+            &TOML
+                .replace("2025.2", "2024.1")
+                .replace("temperature_kelvin = 300", "temperature_kelvin = 310")
+                .replace("forcefield = ", "uniprot_ids = [\"P69905\"]\nforcefield = "),
+        );
         assert_eq!(
-            mismatches(&r, &meta).len(),
-            2,
-            "{:?}",
-            mismatches(&r, &meta)
+            refusals(&stored(), &new).unwrap(),
+            vec!["software_version", "temperature_kelvin", "uniprot_ids"]
         );
     }
 
     #[test]
-    fn the_alias_is_not_one_of_the_processing_fields() {
-        let meta: Meta = toml::from_str(TOML).unwrap();
-        let mut r = row();
-        r.alias = None;
-        assert!(mismatches(&r, &meta).is_empty());
-        r.alias = Some("lam-00".into());
-        assert!(mismatches(&r, &meta).is_empty());
-        // It is updated, once the uploaded files identify the simulation.
-        assert!(text_changes(&r, &meta).contains(&"alias"));
+    fn a_changed_ligand_is_refused() {
+        let with = |smiles: &str| {
+            meta(&format!(
+                "{TOML}\n[[ligands]]\nname = \"benzene\"\nsmiles = \"{smiles}\"\n"
+            ))
+        };
+        assert!(
+            refusals(&with("c1ccccc1"), &with("c1ccccc1"))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            refusals(&with("c1ccccc1"), &with("C1CCCCC1")).unwrap(),
+            vec!["ligands"]
+        );
+    }
+
+    #[test]
+    fn the_short_description_is_in_the_mmcifs_and_refused() {
+        let new = meta(&TOML.replace("new short", "another title"));
+        assert_eq!(
+            refusals(&stored(), &new).unwrap(),
+            vec!["short_description"]
+        );
+    }
+
+    #[test]
+    fn adding_or_removing_the_frame_spacing_is_refused() {
+        let new = meta(&TOML.replace("sampling_frequency_ps = 1.0\n", ""));
+        assert_eq!(
+            refusals(&stored(), &new).unwrap(),
+            vec!["sampling_frequency_ps"]
+        );
+        assert_eq!(
+            refusals(&new, &stored()).unwrap(),
+            vec!["sampling_frequency_ps"]
+        );
     }
 
     #[test]
     fn the_same_text_changes_nothing() {
-        let meta: Meta = toml::from_str(TOML).unwrap();
+        let new = meta(TOML);
         let mut r = row();
-        r.description = meta.description.clone();
-        r.short_description = meta.short_description.clone();
-        assert!(text_changes(&r, &meta).is_empty());
+        r.description = new.description.clone();
+        assert!(text_changes(&r, &new).is_empty());
     }
 }

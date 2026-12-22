@@ -93,10 +93,11 @@ pub enum Command {
     /// Reprocess an existing simulation
     Reprocess(ReprocessArgs),
 
-    /// Replace an existing simulation's metadata text (description, short
-    /// description, run commands, force field and its comments, protonation
-    /// method) in the database and its uploaded mdrepo-metadata.toml, without
-    /// reprocessing; any other field changing is refused
+    /// Replace an existing simulation's metadata text (description, run
+    /// commands, force field and its comments, protonation method) in the
+    /// database and its uploaded mdrepo-metadata.toml, without reprocessing;
+    /// a difference from the uploaded file in any other field (including the
+    /// short description, which is the mmCIF title, and the alias) is refused
     UpdateMetadata(UpdateMetadataArgs),
 
     /// Publish staging simulations on production under new ids: copy their
