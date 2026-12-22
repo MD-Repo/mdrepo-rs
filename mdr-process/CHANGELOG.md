@@ -11,6 +11,15 @@ Bump the version in `mdr-process/Cargo.toml` in the same PR as the change:
   database or iRODS, or in its command line;
 - **patch** (0.2.0 -> 0.2.1) for everything else.
 
+## 0.63.0 (unreleased)
+
+- **RMSF residues have the chain IDs of the mmCIF and the PDB** (#192).
+  With the atom tables, `get_rmsd_rmsf.py` took each residue's chain from
+  the topology: blank for an AMBER one, the segment name ("SYS") for a
+  CHARMM psf. It is now given `minimal.lettered.atoms.tsv`, a copy of
+  minimal.atoms.tsv with the published chain IDs. The RMSD and RMSF values
+  do not change. simulation-processing needs no change.
+
 ## 0.62.0 (unreleased)
 
 - **full.gro and minimal.gro are not published.** They get no
