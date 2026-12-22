@@ -11,6 +11,14 @@ Bump the version in `mdr-process/Cargo.toml` in the same PR as the change:
   database or iRODS, or in its command line;
 - **patch** (0.2.0 -> 0.2.1) for everything else.
 
+## 0.64.0 (unreleased)
+
+- **The ligands are always found in the working minimal.mmcif** (#141), not
+  only when the PDBs were set aside. minimal.pdb is read only when this run
+  could not write the mmCIF. Needs simulation-processing#104 or later: an
+  older `mol_id.py` finds no ligand in an mmCIF, and only the debug log says
+  why.
+
 ## 0.63.0 (unreleased)
 
 - **RMSF residues have the chain IDs of the mmCIF and the PDB** (#192).

@@ -767,6 +767,9 @@ pub struct ProcessedTrajectory {
     pub min_psf: Option<PathBuf>,
     pub full_xtc: PathBuf,
     pub min_pdb: PathBuf,
+    /// The working minimal.mmcif this run wrote (`process::write_work_mmcifs`,
+    /// mdrepo-rs#141); None when it could not be written
+    pub min_mmcif: Option<PathBuf>,
     pub min_xtc: PathBuf,
     pub sampled_xtc: PathBuf,
     pub thumbnail_png: PathBuf,
