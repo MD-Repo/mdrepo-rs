@@ -1555,8 +1555,8 @@ pub fn process_trajectory(args: ProcessTrajectoryArgs) -> Result<ProcessedTrajec
     // tables when they agree with the pdbs (mdrepo-rs#141), for any engine.
     // Else, from a .psf: cpptraj takes a .psf atom's element from its mass,
     // which reads a repartitioned hydrogen as helium. Everything downstream
-    // -- the ligand inference, the sequence, the thumbnail -- reads these
-    // two files.
+    // -- the working mmCIF (so the ligand inference), the sequence -- takes
+    // its elements from these two files then.
     let top = args.input_dir.join(args.topology_file_name);
     let mut warnings = if pdbs_unpublished.is_some() {
         vec![]
@@ -1687,6 +1687,7 @@ pub fn process_trajectory(args: ProcessTrajectoryArgs) -> Result<ProcessedTrajec
         min_psf,
         full_xtc,
         min_pdb,
+        min_mmcif,
         min_xtc,
         sampled_xtc,
         thumbnail_png,
@@ -3195,16 +3196,12 @@ fn structure_chains(
 }
 
 // --------------------------------------------------
-/// The structure `mol_id.py` finds the ligands in: minimal.pdb, or the
-/// working minimal.mmcif when the pdbs were set aside because they cannot
-/// hold the coordinates (mdrepo-rs#141; mol_id.py reads an mmCIF from
-/// simulation-processing#104, with gemmi)
-fn ligand_structure(example: &ProcessedTrajectory) -> PathBuf {
-    if example.pdbs_unpublished.is_some() {
-        Path::new(&example.directory_name).join("minimal.mmcif")
-    } else {
-        example.min_pdb.clone()
-    }
+/// The structure `mol_id.py` finds the ligands in: the working minimal.mmcif
+/// (mdrepo-rs#141; mol_id.py reads an mmCIF from simulation-processing#104,
+/// with gemmi). minimal.pdb only when this run could not write the mmCIF,
+/// which `process_trajectory` has warned of.
+fn ligand_structure(example: &ProcessedTrajectory) -> &Path {
+    example.min_mmcif.as_deref().unwrap_or(&example.min_pdb)
 }
 
 // --------------------------------------------------
@@ -3275,7 +3272,7 @@ pub fn make_import_json(
         (vec![], vec![], vec![])
     } else {
         get_inferred_ligands(
-            &ligand_structure(args.example_trajectory),
+            ligand_structure(args.example_trajectory),
             args.processed_dir,
             args.script_dir,
             args.uv,
@@ -4040,14 +4037,14 @@ impl InferredLigandInputs {
 }
 
 // --------------------------------------------------
-/// The ligands `mol_id.py` infers from `min_pdb` (small molecules, then
+/// The ligands `mol_id.py` infers from `structure` (small molecules, then
 /// peptide ligands), and what it said about them
 /// for the submitter: a residue passed over as part of a polymer chain, a
 /// ligand recorded as released from one. Both are kept in `processed_dir`, so
 /// a rerun that finds them reports the same notes; they are reused only for
 /// the same `mol_id.py` and the same structure (`InferredLigandInputs`).
 pub fn get_inferred_ligands(
-    min_pdb: &Path,
+    structure: &Path,
     processed_dir: &Path,
     script_dir: &Path,
     uv: &Path,
@@ -4056,7 +4053,7 @@ pub fn get_inferred_ligands(
     let notes_file = processed_dir.join("ligand_notes.json");
     let inputs_file = processed_dir.join(INFERRED_LIGAND_INPUTS_FILE);
     let mol_tools = script_dir.join("mol_id.py");
-    let inputs = InferredLigandInputs::current(&mol_tools, min_pdb)?;
+    let inputs = InferredLigandInputs::current(&mol_tools, structure)?;
     let reusable = file_exists(&out_file)
         && InferredLigandInputs::read(&inputs_file).is_some_and(|i| i.covers(&inputs));
     if reusable {
@@ -4072,7 +4069,7 @@ pub fn get_inferred_ligands(
             "run",
             mol_tools.to_string_lossy().as_ref(),
             "both",
-            min_pdb.to_string_lossy().as_ref(),
+            structure.to_string_lossy().as_ref(),
             "--outfile",
             out_file.to_string_lossy().as_ref(),
         ]);
@@ -7179,15 +7176,61 @@ END
         Ok(())
     }
 
-    /// mdrepo-rs#141: mol_id.py reads minimal.pdb, or the working mmCIF
-    /// when the pdbs were set aside
+    /// mdrepo-rs#141: mol_id.py reads the working mmCIF, whether or not the
+    /// pdbs were set aside
     #[test]
-    fn ligands_are_found_in_the_mmcif_when_the_pdbs_were_set_aside() {
+    fn ligands_are_found_in_the_mmcif() {
         let rep = Path::new("/x/rep_1");
         let mut traj = fake_trajectory(rep, "run.xtc");
-        assert_eq!(ligand_structure(&traj), rep.join("minimal.pdb"));
+        traj.min_mmcif = Some(rep.join("minimal.mmcif"));
+        assert_eq!(ligand_structure(&traj), rep.join("minimal.mmcif"));
         traj.pdbs_unpublished = Some("too wide".into());
         assert_eq!(ligand_structure(&traj), rep.join("minimal.mmcif"));
+    }
+
+    /// Without a working mmCIF from this run, minimal.pdb: a minimal.mmcif
+    /// left in the directory by an earlier run is not read
+    #[test]
+    fn ligands_are_found_in_the_pdb_when_no_mmcif_was_written() -> Result<()> {
+        let dir = tempdir()?;
+        fs::write(dir.path().join("minimal.mmcif"), "data_old")?;
+        let traj = fake_trajectory(dir.path(), "run.xtc");
+        assert_eq!(traj.min_mmcif, None);
+        assert_eq!(ligand_structure(&traj), dir.path().join("minimal.pdb"));
+        Ok(())
+    }
+
+    /// `mol_id.py` is given the structure it is asked to read, and a result
+    /// kept from minimal.pdb is not reused for the mmCIF
+    #[test]
+    #[cfg(unix)]
+    fn inferred_ligands_come_from_the_structure_given() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir()?;
+        let d = dir.path();
+        fs::write(d.join("mol_id.py"), "print(1)")?;
+        let (pdb, mmcif) = (d.join("minimal.pdb"), d.join("minimal.mmcif"));
+        fs::write(&pdb, "ATOM")?;
+        fs::write(&mmcif, "data_x")?;
+        // Stands for uv: `uv run mol_id.py both STRUCTURE --outfile OUT`
+        let uv = d.join("uv");
+        fs::write(
+            &uv,
+            "#!/bin/sh\necho \"$4\" >> asked.txt\necho '[]' > \"$6\"\n",
+        )?;
+        fs::set_permissions(&uv, fs::Permissions::from_mode(0o755))?;
+
+        for structure in [&pdb, &mmcif, &mmcif] {
+            get_inferred_ligands(structure, d, d, &uv)?;
+        }
+        let asked = fs::read_to_string(d.join("asked.txt"))?;
+        let want = [&pdb, &mmcif].map(|p| p.display().to_string());
+        assert_eq!(
+            asked.lines().collect::<Vec<_>>(),
+            want,
+            "the third is reused"
+        );
+        Ok(())
     }
 
     /// mdrepo-rs#141: set-aside pdbs are not listed, so they get no
@@ -7232,6 +7275,7 @@ END
             min_psf: None,
             full_xtc: rep_dir.join("full.xtc"),
             min_pdb: rep_dir.join("minimal.pdb"),
+            min_mmcif: None,
             min_xtc: rep_dir.join("minimal.xtc"),
             sampled_xtc: rep_dir.join("sampled.xtc"),
             thumbnail_png: rep_dir.join("thumbnail.png"),
