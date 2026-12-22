@@ -2565,10 +2565,10 @@ pub fn get_rmsd_rmsf(
             cmd
         };
         let pdb = min_pdb.to_string_lossy();
-        // The atom names and residues from minimal.atoms.tsv when the
+        // The atom names and residues from the atom table when the
         // tables are taken (#141 part 3); the same values, checked on 338
         // real simulations, without reading the pdb
-        match minimal_table(full_pdb, min_pdb) {
+        match rmsf_table(full_pdb, min_pdb)? {
             Some(table) => {
                 debug!("RMSD/RMSF from the atom table");
                 run_helper_new_or_old(
@@ -5252,16 +5252,25 @@ fn run_helper_new_or_old(
 }
 
 // --------------------------------------------------
-/// minimal.atoms.tsv beside `min_pdb`, when `MmcifAtoms::for_dir` takes the
-/// tables (they agree with the pdbs, or the pdbs cannot be read)
-fn minimal_table(full_pdb: &Path, min_pdb: &Path) -> Option<PathBuf> {
-    let dir = min_pdb.parent()?;
-    match mmcif_writer::MmcifAtoms::for_dir(dir, full_pdb, min_pdb) {
-        Ok((atoms, None)) if atoms.source == mmcif_writer::AtomSource::Table => {
-            Some(dir.join("minimal.atoms.tsv"))
-        }
-        _ => None,
-    }
+/// The atom table for `get_rmsd_rmsf.py`, when `MmcifAtoms::for_dir` takes
+/// the tables (they agree with the pdbs, or the pdbs cannot be read), else
+/// None. The script names each RMSF residue's chain from it, and a topology
+/// often states no chains (AMBER) or other names (a CHARMM psf's segments),
+/// so this is a copy of minimal.atoms.tsv with the chain IDs of the mmCIF
+/// and the pdbs (mdrepo-rs#192): `minimal.lettered.atoms.tsv`.
+fn rmsf_table(full_pdb: &Path, min_pdb: &Path) -> Result<Option<PathBuf>> {
+    let Some(dir) = min_pdb.parent() else {
+        return Ok(None);
+    };
+    let atoms = match mmcif_writer::MmcifAtoms::for_dir(dir, full_pdb, min_pdb) {
+        Ok((atoms, None)) if atoms.source == mmcif_writer::AtomSource::Table => atoms,
+        _ => return Ok(None),
+    };
+    let chains: Vec<&str> = atoms.min.atoms.iter().map(|a| a.chain.as_str()).collect();
+    let text = fs::read_to_string(dir.join("minimal.atoms.tsv"))?;
+    let out = dir.join("minimal.lettered.atoms.tsv");
+    fs::write(&out, crate::atoms::set_table_chains(&text, &chains)?)?;
+    Ok(Some(out))
 }
 
 // --------------------------------------------------
@@ -6142,7 +6151,7 @@ done
         let c = calls(dir.path());
         assert_eq!(c.len(), 1, "{c:?}");
         assert!(
-            c[0].contains("--atoms") && c[0].contains("minimal.atoms.tsv"),
+            c[0].contains("--atoms") && c[0].contains("minimal.lettered.atoms.tsv"),
             "{c:?}"
         );
         assert!(
@@ -6150,6 +6159,77 @@ done
             "{c:?}"
         );
         assert!(c[0].contains("minimal.xtc"));
+    }
+
+    /// Each atom's chain in the table the RMSF script is given, or None
+    /// when it is given the pdb
+    fn rmsf_chains(dir: &Path) -> Option<Vec<String>> {
+        let table = rmsf_table(&dir.join("full.pdb"), &dir.join("minimal.pdb"));
+        let text = fs::read_to_string(table.unwrap()?).unwrap();
+        let rows = crate::atoms::read_table(&text).unwrap().rows;
+        Some(rows.into_iter().map(|r| r.chain).collect())
+    }
+
+    /// Letter the folder's pdbs as an import does before the RMSF, and
+    /// return minimal.pdb's chain for each atom
+    fn letter_pdbs(dir: &Path) -> Vec<String> {
+        let (full, min) = (dir.join("full.pdb"), dir.join("minimal.pdb"));
+        label_chains_in(dir, &full, &min).unwrap();
+        let text = fs::read_to_string(&min).unwrap();
+        let atoms = crate::atoms::read_pdb(&text).unwrap().atoms;
+        atoms.into_iter().map(|a| a.chain).collect()
+    }
+
+    /// mdrepo-rs#192: an AMBER topology names no chains
+    #[test]
+    fn rmsf_gets_the_pdbs_letters_for_a_topology_without_chains() {
+        let dir = script_folder(true);
+        let before = fs::read(dir.path().join("minimal.atoms.tsv")).unwrap();
+        let pdb = letter_pdbs(dir.path());
+        assert_eq!(pdb, [["A"; 6], ["B"; 6]].concat());
+        assert_eq!(rmsf_chains(dir.path()).unwrap(), pdb);
+        // The table itself is what the topology states
+        let after = fs::read(dir.path().join("minimal.atoms.tsv")).unwrap();
+        assert_eq!(before, after);
+    }
+
+    /// A CHARMM psf's segments are not the pdbs' chain IDs
+    #[test]
+    fn rmsf_gets_the_pdbs_letters_for_a_topology_with_segments() {
+        let dir = table_folder(
+            &blank_pdb(true, "GLY SER"),
+            &per_atom("PROA", "PROB", "WAT"),
+            None,
+            |r| r,
+        );
+        let pdb = letter_pdbs(dir.path());
+        assert!(pdb.iter().all(|c| c.len() == 1), "{pdb:?}");
+        assert_ne!(pdb[0], pdb[6]);
+        assert_eq!(rmsf_chains(dir.path()).unwrap(), pdb);
+    }
+
+    /// Set-aside pdbs (#141) are not lettered: the letters are the mmCIF's
+    #[test]
+    fn rmsf_gets_letters_when_the_pdbs_are_set_aside() {
+        let dir = script_folder(true);
+        for f in ["full.pdb", "minimal.pdb"] {
+            fs::remove_file(dir.path().join(f)).unwrap();
+        }
+        assert_eq!(
+            rmsf_chains(dir.path()).unwrap(),
+            [["A"; 6], ["B"; 6]].concat()
+        );
+    }
+
+    #[test]
+    fn rmsf_gets_no_table_when_the_tables_are_not_taken() {
+        let dir = script_folder(false);
+        assert_eq!(rmsf_chains(dir.path()), None);
+        // There, but not a table
+        let dir = script_folder(true);
+        fs::write(dir.path().join("minimal.atoms.tsv"), "junk\n").unwrap();
+        assert_eq!(rmsf_chains(dir.path()), None);
+        assert!(!dir.path().join("minimal.lettered.atoms.tsv").exists());
     }
 
     #[test]

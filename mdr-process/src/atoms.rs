@@ -260,6 +260,39 @@ pub fn read_table(text: &str) -> Result<Table> {
     Ok(Table { elements, rows })
 }
 
+// --------------------------------------------------
+/// An atom table's `text` with its chain column set to `chains`, one per
+/// row; every other byte is kept. For a helper that reads the table and
+/// has to name the chains as the published files do (mdrepo-rs#192).
+pub fn set_table_chains(text: &str, chains: &[&str]) -> Result<String> {
+    let num_rows = read_table(text)?.rows.len();
+    if num_rows != chains.len() {
+        bail!("{} chains for a table of {num_rows} atoms", chains.len());
+    }
+    if let Some(bad) = chains.iter().find(|c| c.contains(['\t', '\n', '\r'])) {
+        bail!("not a chain ID: {bad:?}");
+    }
+    let col = TABLE_COLUMNS
+        .iter()
+        .position(|c| *c == "chain")
+        .expect("the table has a chain column");
+    let mut out = String::with_capacity(text.len() + 2 * num_rows);
+    let mut chains = chains.iter();
+    let mut in_rows = false;
+    for line in text.split_inclusive('\n') {
+        // As read_table reads it: comments, then the header, then the rows
+        if !in_rows || line.starts_with('#') {
+            in_rows = in_rows || line.trim_end() == TABLE_COLUMNS.join("\t");
+            out.push_str(line);
+            continue;
+        }
+        let mut fields: Vec<&str> = line.split('\t').collect();
+        fields[col] = chains.next().expect("one chain per row");
+        out.push_str(&fields.join("\t"));
+    }
+    Ok(out)
+}
+
 /// Frame 1 of a trajectory: coordinates (Angstrom) and the cell, when its
 /// box is one (`output_checks::box_kind`)
 #[derive(Debug, Clone, PartialEq)]
@@ -401,6 +434,54 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two atoms with blank chains, then one of chain X
+    fn small_table() -> String {
+        testing::table_text(&[
+            ("N", "GLY", 1, "", "N", 0, 1),
+            ("CA", "GLY", 1, "", "C", 0, 2),
+            ("N", "SER", 1, "X", "N", 0, 5),
+        ])
+    }
+
+    #[test]
+    fn set_table_chains_changes_only_the_chain_column() {
+        let text = small_table();
+        let new = set_table_chains(&text, &["A", "A", "B"]).unwrap();
+        let (old, got) = (read_table(&text).unwrap(), read_table(&new).unwrap());
+        let chains: Vec<&str> = got.rows.iter().map(|r| r.chain.as_str()).collect();
+        assert_eq!(chains, ["A", "A", "B"]);
+        assert_eq!(got.elements, old.elements);
+        for (o, g) in old.rows.iter().zip(&got.rows) {
+            let g = TableRow {
+                chain: o.chain.clone(),
+                ..g.clone()
+            };
+            assert_eq!(&g, o);
+        }
+        // The chains it had give the same bytes, with or without a last newline
+        assert_eq!(set_table_chains(&text, &["", "", "X"]).unwrap(), text);
+        let cut = text.trim_end();
+        assert_eq!(set_table_chains(cut, &["", "", "X"]).unwrap(), cut);
+    }
+
+    #[test]
+    fn set_table_chains_keeps_the_segid() {
+        let text = small_table().replace("\tX\t\t", "\tP0\tPROA\t");
+        let new = set_table_chains(&text, &["", "", "A"]).unwrap();
+        let row = &read_table(&new).unwrap().rows[2];
+        assert_eq!((row.chain.as_str(), row.segid.as_str()), ("A", "PROA"));
+    }
+
+    #[test]
+    fn set_table_chains_refuses_what_does_not_fit() {
+        let text = small_table();
+        let err = |t: &str, c: &[&str]| set_table_chains(t, c).unwrap_err().to_string();
+        assert_eq!(err(&text, &["A"]), "1 chains for a table of 3 atoms");
+        assert_eq!(err(&text, &["A"; 4]), "4 chains for a table of 3 atoms");
+        assert!(err(&text, &["A", "A\tB", "C"]).contains("not a chain ID"));
+        assert!(err("junk\n", &[]).contains("not an mdrepo atoms table"));
+    }
 
     const LINE: &str = "ATOM      1  N   ALA A  12A     11.104   6.134  -6.504  0.50 12.25           N1+";
 
