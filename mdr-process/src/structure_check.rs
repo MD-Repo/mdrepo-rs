@@ -249,7 +249,8 @@ fn same_atom_name(pdb: &str, top: &str) -> bool {
 /// Residue names that tools spell differently for the same thing
 const ALIASES: [&[&str]; 2] = [
     &[
-        "HIS", "HSD", "HSE", "HSP", "HID", "HIE", "HIP", "HIS1", "HISD", "HISE", "HISH",
+        "HIS", "HSD", "HSE", "HSP", "HSC", "HID", "HIE", "HIP", "HIS1", "HISD", "HISE",
+        "HISH",
     ],
     &[
         "HOH", "WAT", "SOL", "TIP3", "TIP", "T3P", "TIP4", "T4P", "TIP5", "SPC", "H2O",
@@ -336,6 +337,45 @@ pub fn check_pdb_text(
         compare_with_topology(&mut report, &sites, top, names);
     }
     report
+}
+
+// --------------------------------------------------
+/// For a PDB processing WROTE (full.pdb, minimal.pdb; mdrepo-rs#141): why
+/// its coordinates cannot be read, or None when every atom of the first
+/// model is in the exact 8.3f shape. The same rule as a submitted PDB's
+/// (`check_pdb_text`). cpptraj fills a value too wide for its field with
+/// `*`, which [`crate::pdb_coords`] refuses; `gmx` prints the wider number,
+/// so the columns run together (`10496.98610500.00010500.000`) and every
+/// 8-column read is a number, the wrong one, with no error.
+pub fn unfit_coordinates(pdb_name: &str, pdb: &str) -> Option<String> {
+    let mut atoms = 0;
+    let mut bad: Vec<(usize, String)> = vec![];
+    for (num, line) in pdb.lines().enumerate() {
+        if line.starts_with("ENDMDL") {
+            break;
+        }
+        if is_atom_record(line) {
+            atoms += 1;
+            if let Some(why) = coordinate_problem(line) {
+                bad.push((num + 1, why));
+            }
+        }
+    }
+    if bad.is_empty() {
+        return None;
+    }
+    let quoted: Vec<String> = bad
+        .iter()
+        .take(QUOTED)
+        .map(|(num, why)| format!("line {num}: {why}"))
+        .collect();
+    Some(format!(
+        "{pdb_name}: {} of {atoms} atoms have coordinates that do not fit the \
+         PDB format's columns: {}{}",
+        bad.len(),
+        quoted.join("; "),
+        if bad.len() > QUOTED { "; ..." } else { "" }
+    ))
 }
 
 // --------------------------------------------------
@@ -819,6 +859,71 @@ mod tests {
         );
     }
 
+    // --- unfit_coordinates: the PDBs processing writes (mdrepo-rs#141) ---
+
+    /// full.pdb's first atom as gmx wrote it for MDR00036436's trajectory
+    /// in a 2,100 nm box (2026-12-21): the protein centred near 1,050 nm
+    const GMX_RUN_TOGETHER: &str = "ATOM      1  N   GLY     1    \
+        10508.68010503.81110496.881  1.00  0.00           N";
+
+    #[test]
+    fn processing_output_that_fits_passes() {
+        assert_eq!(unfit_coordinates("full.pdb", &three("0.000")), None);
+        let edge = rec(1, "CA", "ALA", 1, ["9999.999", "-999.999", "0.000"]);
+        assert_eq!(unfit_coordinates("full.pdb", &edge), None);
+    }
+
+    #[test]
+    fn gmx_run_together_coordinates_do_not_fit() {
+        // each 8-column slice is a number, so the plain reader takes them
+        assert!(crate::pdb_coords::read_xyz(GMX_RUN_TOGETHER).is_ok());
+        let why = unfit_coordinates("full.pdb", GMX_RUN_TOGETHER).unwrap();
+        assert!(
+            why.starts_with(
+                "full.pdb: 1 of 1 atoms have coordinates that do not fit the \
+                 PDB format's columns: line 1: columns 31-38 hold \"10508.68\""
+            ),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn cpptraj_asterisks_do_not_fit() {
+        let pdb = three("********");
+        let why = unfit_coordinates("minimal.pdb", &pdb).unwrap();
+        assert!(why.starts_with("minimal.pdb: 1 of 3 atoms"), "{why}");
+        assert!(
+            why.contains("line 2: columns 47-54 hold \"********\""),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn unfit_lines_are_counted_and_three_quoted() {
+        let pdb: String = (1..=5)
+            .map(|i| rec(i, "CA", "ALA", i, ["10000.50", "0.000", "0.000"]) + "\n")
+            .collect();
+        let why = unfit_coordinates("full.pdb", &pdb).unwrap();
+        assert!(why.starts_with("full.pdb: 5 of 5 atoms"), "{why}");
+        assert_eq!(why.matches("line ").count(), 3, "{why}");
+        assert!(why.ends_with("; ..."), "{why}");
+    }
+
+    #[test]
+    fn unfit_coordinates_reads_the_first_model_only() {
+        let pdb = format!(
+            "MODEL        1\n{}\nENDMDL\nMODEL        2\n{GMX_RUN_TOGETHER}\nENDMDL\n",
+            rec(1, "N", "ALA", 1, ["0.000", "0.000", "0.000"])
+        );
+        assert_eq!(unfit_coordinates("full.pdb", &pdb), None);
+    }
+
+    #[test]
+    fn a_file_with_no_atoms_is_not_unfit() {
+        // whether a PDB has atoms is the output checks' question
+        assert_eq!(unfit_coordinates("full.pdb", "REMARK x\nEND\n"), None);
+    }
+
     #[test]
     fn a_short_line_is_refused() {
         let pdb = "ATOM      1  CA  ALA A   1       1.000   2.000\n";
@@ -975,6 +1080,8 @@ mod tests {
     #[test]
     fn residue_name_spellings_of_the_same_thing_match() {
         assert!(same_residue_name("HIS", "HSD"));
+        assert!(same_residue_name("HSC", "HSP"));
+        assert!(same_residue_name("HIS", "HSC"));
         assert!(same_residue_name("HOH", "TIP3"));
         assert!(same_residue_name("WAT", "SOL"));
         assert!(same_residue_name("TIP", "TIP3"));

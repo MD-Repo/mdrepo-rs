@@ -3,8 +3,8 @@ use clap::Parser;
 use libmdrepo::metadata::MetaCheckOptions;
 use log::info;
 use mdr_process::{
-    backfill, backfill_declared, backfill_uniprot, output_checks, process, replicates,
-    reprocess, residue_formulas, sequence, ticket,
+    backfill, backfill_declared, backfill_rmsf, backfill_uniprot, output_checks,
+    process, promote, replicates, reprocess, residue_formulas, sequence, ticket,
     types::{Cli, Command, LogLevel},
     update_metadata, validate,
 };
@@ -13,7 +13,17 @@ use which::which;
 
 // --------------------------------------------------
 fn main() {
-    if let Err(e) = run(Cli::parse()) {
+    let cli = Cli::parse();
+    let to_file = cli.log_file.is_some();
+    if let Err(e) = run(cli) {
+        // A run with --log-file is read afterwards from that file, which
+        // ended on the last step and never said why the run stopped
+        // (MDR00022148, 2026-12-16). Without one, the log is the terminal,
+        // which gets the error below.
+        if to_file {
+            log::error!("Error: {e}");
+            log::logger().flush();
+        }
         eprintln!("Error: {e}");
         std::process::exit(1);
     }
@@ -34,6 +44,10 @@ fn run(args: Cli) -> Result<()> {
             // `meta-check --json` owns stdout: a program parses it as one
             // JSON object, so the log goes to stderr there
             _ if matches!(&args.command, Command::MetaCheck(a) if a.json) => {
+                env_logger::Target::Stderr
+            }
+            // `promote` prints its id mapping on stdout for mdrepo-agent
+            _ if matches!(&args.command, Command::Promote(_)) => {
                 env_logger::Target::Stderr
             }
             _ => env_logger::Target::Stdout,
@@ -86,6 +100,17 @@ fn run(args: Cli) -> Result<()> {
         }
         Command::BackfillDeclaredUniprot(args) => {
             backfill_declared::backfill_declared_uniprot(args)?;
+            info!("Finished");
+            Ok(())
+        }
+        Command::BackfillRmsf(args) => {
+            backfill_rmsf::backfill_rmsf(args)?;
+            info!("Finished");
+            Ok(())
+        }
+        Command::Promote(args) => {
+            let done = promote::promote(args)?;
+            println!("{}", serde_json::to_string_pretty(&done)?);
             info!("Finished");
             Ok(())
         }

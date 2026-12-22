@@ -37,7 +37,7 @@ use anyhow::{Result, anyhow, bail};
 use chrono::Utc;
 use diesel::{PgConnection, connection::Connection};
 use libmdrepo::metadata;
-use log::debug;
+use log::{debug, warn};
 use mdr_db::{models::*, ops};
 use std::{
     collections::{HashMap, HashSet},
@@ -47,7 +47,7 @@ use std::{
 /// Uploads made under this ORCID are attributed to the fixed `mdrepo_admin`
 /// account rather than a specific contributor.
 pub const ADMIN_ORCID: &str = "0000-0000-0000-0000";
-const ADMIN_USERNAME: &str = "mdrepo_admin";
+pub(crate) const ADMIN_USERNAME: &str = "mdrepo_admin";
 
 /// Solute names the frontend expects in their ionic form. Chloride is an anion:
 /// the script's table said `Cl+`, which is why we diverge from it here.
@@ -96,6 +96,7 @@ pub fn import_simulation(
         let sim_id = upsert_simulation(conn, sim, opts, software_id)?;
         let mdrepo_id = format!("MDR{sim_id:08}");
         debug!("Importing {mdrepo_id}");
+        ops::upsert_simulation_rmsd_rmsf(conn, &rmsd_rmsf_row(sim_id, sim))?;
 
         if opts.reprocess_simulation_id.is_some() {
             let n = ops::delete_processed_files_for_simulation(conn, sim_id)?;
@@ -505,8 +506,6 @@ fn upsert_simulation(
                 integration_timestep_fs: Some(Some(sim.integration_timestep_fs)),
                 water_type: Some(sim.water_type.clone()),
                 water_density: Some(sim.water_density),
-                rmsd_values: Some(Some(sim.rmsd_values.clone())),
-                rmsf_values: Some(Some(sim.rmsf_values.clone())),
                 forcefield: Some(sim.forcefield.clone()),
                 forcefield_comments: Some(sim.forcefield_comments.clone()),
                 num_replicates: Some(Some(sim.num_replicates as i32)),
@@ -548,8 +547,6 @@ fn upsert_simulation(
             integration_timestep_fs: Some(sim.integration_timestep_fs),
             water_type: sim.water_type.clone(),
             water_density: sim.water_density,
-            rmsd_values: Some(sim.rmsd_values.clone()),
-            rmsf_values: Some(sim.rmsf_values.clone()),
             forcefield: sim.forcefield.clone(),
             forcefield_comments: sim.forcefield_comments.clone(),
             num_replicates: Some(sim.num_replicates as i32),
@@ -570,6 +567,37 @@ fn upsert_simulation(
     )?;
 
     Ok(created.id)
+}
+
+// --------------------------------------------------
+/// The simulation's md_simulation_rmsd_rmsf row (Django 0314): its RMSD,
+/// its RMSF, and each RMSF value's residue (#169). Every column is
+/// written, null included, so residues from an earlier run never stay
+/// paired with new values. Residues that do not line up with `rmsf_values`
+/// are stored as null: an off-by-one list would tie every chart point to
+/// the wrong residue, and the table's CHECK would refuse it anyway.
+fn rmsd_rmsf_row(sim_id: i64, sim: &ExportSimulation) -> SimulationRmsdRmsf {
+    let residues = match &sim.rmsf_residues {
+        Some(r) if r.fits(sim.rmsf_values.len()) => Some(r),
+        Some(_) => {
+            warn!(
+                "RMSF residues do not match the {} RMSF values; \
+                storing no residues",
+                sim.rmsf_values.len()
+            );
+            None
+        }
+        None => None,
+    };
+    SimulationRmsdRmsf {
+        simulation_id: sim_id,
+        rmsd_values: sim.rmsd_values.clone(),
+        rmsf_values: sim.rmsf_values.clone(),
+        chain_labels: residues.map(|r| r.chains.clone()),
+        residue_numbers: residues.map(|r| r.numbers.clone()),
+        insertion_codes: residues.map(|r| r.insertion_codes.clone()),
+        residue_names: residues.map(|r| r.names.clone()),
+    }
 }
 
 // --------------------------------------------------

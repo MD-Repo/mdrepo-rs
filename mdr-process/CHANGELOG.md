@@ -11,7 +11,7 @@ Bump the version in `mdr-process/Cargo.toml` in the same PR as the change:
   database or iRODS, or in its command line;
 - **patch** (0.2.0 -> 0.2.1) for everything else.
 
-## 0.50.0 (unreleased)
+## 0.65.0 (unreleased)
 
 - **`update-metadata` replaces a simulation's metadata text without
   reprocessing it.** `mdr-process update-metadata SIM_ID --meta FILE`
@@ -27,6 +27,278 @@ Bump the version in `mdr-process/Cargo.toml` in the same PR as the change:
   structure and topology among its uploaded files, in which case the alias
   is updated too. `--dry-run` says what would change. A wrong sentence in about 500 PNNL descriptions on staging
   would otherwise have cost a full reprocess of each.
+
+## 0.64.0 (unreleased)
+
+- **The ligands are always found in the working minimal.mmcif** (#141), not
+  only when the PDBs were set aside. minimal.pdb is read only when this run
+  could not write the mmCIF. Needs simulation-processing#104 or later: an
+  older `mol_id.py` finds no ligand in an mmCIF, and only the debug log says
+  why.
+
+## 0.63.0 (unreleased)
+
+- **RMSF residues have the chain IDs of the mmCIF and the PDB** (#192).
+  With the atom tables, `get_rmsd_rmsf.py` took each residue's chain from
+  the topology: blank for an AMBER one, the segment name ("SYS") for a
+  CHARMM psf. It is now given `minimal.lettered.atoms.tsv`, a copy of
+  minimal.atoms.tsv with the published chain IDs. The RMSD and RMSF values
+  do not change. simulation-processing needs no change.
+
+## 0.62.0 (unreleased)
+
+- **full.gro and minimal.gro are not published.** They get no
+  `md_processed_file` row and no iRODS copy. The mmCIF has the coordinates
+  and box, and the `.psf` has the bonds. Conversion still writes both to the
+  replicate's directory and still fails without them: for a submitted `.cor`
+  or `.rst7`, a missing `.gro` is the only sign that its atom count is not
+  the topology's.
+
+## 0.61.0 (unreleased)
+
+- **A PDB that cannot hold the coordinates is not published** (#141). gmx
+  writes a coordinate past 9999.999 A as the wider number, so the fixed
+  columns run together and every reader takes the wrong numbers with no
+  error (cpptraj writes asterisks). Right after conversion,
+  `set_aside_unfit_pdbs` checks full.pdb and minimal.pdb
+  (`structure_check::unfit_coordinates`, first model). When either does
+  not fit and the topology's atom tables are there, both are renamed
+  `<name>.unpublished` with the reason in `pdbs_unpublished.txt`; they are
+  left out of the processed files (no `md_processed_file` row, no iRODS or
+  media copy), and the submitter is told. Without the tables (a GROMACS
+  upload with no usable .top or .tpr) the PDBs are the only record of the
+  atom names, so processing stops with a message that says so.
+- **A working mmCIF pair right after conversion**, from the atoms
+  `MmcifAtoms::for_dir` takes, with no database input; the import still
+  writes the published pair over it with the entry id and ligands. The
+  thumbnail is drawn from it (`--format mmcif`), falling back to
+  minimal.pdb when the mmCIF cannot be drawn and the PDB is published.
+- `MmcifAtoms::from_pdbs` refuses a PDB whose coordinates do not fit, so
+  `for_dir` and everything that uses it (chains, the coarse-grained check,
+  the standard .psf, the mmCIF, RMSD/RMSF's atom table) takes the tables.
+  Before, a run-together PDB disagreed with the tables and was taken over
+  them.
+- The replicate topology comparison and the matching of declared sequence
+  ligands to molecules (`sequence::find_blobs_of`) read the tables when the
+  PDBs were set aside.
+- For a simulation whose PDBs were set aside, ligand inference
+  (`mol_id.py`) reads the working minimal.mmcif. That needs a
+  simulation-processing whose mol_id.py reads an mmCIF (gemmi, and ligands
+  past 9999.999 A); with an older one no ligand is found. Every other
+  simulation still gives it minimal.pdb.
+- A re-run that finds the outputs converted accepts set-aside PDBs.
+
+## 0.60.0 (unreleased)
+
+- **`promote`: publish staging simulations on production**
+  (MD-Repo/mdrepo-agent#138; #151-#157). `mdr-process promote SIM_ID...`
+  copies each staging simulation's rows to production under a new id (one
+  transaction; shared rows found by natural key as the import finds them,
+  never changed), puts it in the production group matching its staging
+  related group, moves its iRODS collection (`gocmd mv`, a catalog rename
+  within the zone) and preview directory (`mv` on the media host), writes
+  the new id into `full.mmcif` and `minimal.mmcif` and their rows' md5 and
+  size, and finally sets `promoted_to_production_id` on the staging row.
+  Owner `mdrepo_admin`; private unless `--public`, which is applied only
+  after the file steps; only finished agent
+  imports. Each step tells from the systems whether it has run, so a rerun
+  finishes a promotion that stopped. `--dry-run` reads both servers, iRODS
+  and the media host, and checks the mmCIFs would rewrite, changing
+  nothing. Prints `[{staging_id, production_id, status}]` on stdout; the log
+  goes to stderr. Needs `STAGING_DSN`, `PRODUCTION_DSN`, `SCRIPT_DIR` (for
+  the media host's credentials), `gocmd` and `uv`, and md-repo-app 0316 on
+  staging. The rewritten `minimal.mmcif` also replaces the media host's copy
+  in the moved preview directory.
+
+## 0.59.0 (unreleased)
+
+- **CHARMM's `HSC` is histidine.** `HSC`, the older CHARMM name for the
+  charged histidine (`HSP` now), was not in the residue tables, so each one
+  came out `X` in `md_polymer.sequence`, kept `HSC` in `residues`, and gave
+  the protein its own `md_polymer` row. It now folds to `HIS` / `H` like
+  `HSP`. In prod, 391 residues in 73 polymers (73 simulations,
+  MDR00021551-MDR00065725) carry it; those rows are not changed here. The
+  PDB's `HSC` is also a ligand, (S)-3-hydroxydecanoyl-CoA, so the name
+  alone does not make a residue an amino acid: only one with a backbone
+  (N, CA, C) is read as histidine.
+
+## 0.58.1 (unreleased)
+
+- **Errors that say why.** A conversion that exits 0 but writes no
+  full/minimal output now shows its stderr first and only the last 40
+  lines of its stdout. Before, all of stdout came first (about 4,000
+  cpptraj lines for MDR00022148) and buried the reason. With `--log-file`,
+  the error that ends a run is also the log's last line (it went to stderr
+  only).
+
+## 0.58.0 (unreleased)
+
+- **The thumbnail is drawn from `minimal.mmcif`** (#141): once the import
+  has written the mmCIF pair, `create_preview.py` draws the thumbnail again
+  from `minimal.mmcif`, the file the site's viewer loads, and the new
+  picture's md5 and size replace the old row. The first thumbnail, drawn
+  from `minimal.pdb` before the import, stays when the redraw fails or the
+  mmCIF was not written; only the log says so. Needs
+  simulation-processing#99 (`--format`); an older `create_preview.py`
+  refuses `--format` and the PDB thumbnail stays. One more render per
+  import (seconds).
+
+## 0.57.0 (unreleased)
+
+- **`backfill-rmsf`** (#169): RMSD and RMSF, with each RMSF value's
+  residue, for simulations imported before 0.56.0. For each simulation ID
+  in a file, it fetches the processed `minimal.pdb` and `minimal.xtc` from
+  iRODS `release/`, runs `get_rmsd_rmsf.py` as an import does, and writes
+  `md_simulation_rmsd_rmsf`, and nothing else.
+  - It writes only when the new values agree with the stored ones (within
+    0.01 Å): the same, or the stored RMSF is the new one thinned the old way
+    ("unthinned"). Anything else is reported as "changed" and left alone,
+    unless `--allow-changed`.
+  - `--dry-run` writes no database. `--max-bytes` skips large minimal
+    trajectories (default 4 GiB). `--keep-files` lets a later run reuse the
+    downloads and results.
+  - `--out` writes a report with one row per simulation; one simulation's
+    failure doesn't stop the run.
+- mdr-db: `ops::find_processed_file_by_type`.
+
+## 0.56.0 (2026-12-17)
+
+- **RMSD and RMSF move to their own table, with each RMSF value's
+  residue** (#169):
+  - `rmsd_rmsf.json` may carry `rmsf_residues` (chains, numbers,
+    insertion_codes, names: four lists parallel to `rmsf`), written by the
+    `get_rmsd_rmsf.py` of
+    https://github.com/MD-Repo/simulation-processing/pull/95, which also
+    stops thinning RMSF.
+  - The import writes `md_simulation_rmsd_rmsf` (md-repo-app migrations
+    0314 and 0315, which must be applied first): one row per simulation
+    with `rmsd_values`, `rmsf_values`, `chain_labels`, `residue_numbers`,
+    `insertion_codes` and `residue_names`. `md_simulation` no longer has
+    `rmsd_values` or `rmsf_values`.
+  - Every import upserts the whole row, null residues included, so
+    residues from an earlier run never stay paired with new values.
+  - Residues that do not line up with the values are dropped with a
+    warning, and the values are kept. The table's CHECK refuses them too.
+  - An `rmsd_rmsf.json` from before this (no `rmsf_residues`) still loads,
+    and stores null residues. `get_rmsd_rmsf` reuses an `rmsd_rmsf.json`
+    already in the trajectory's directory, so a backfill must not leave an
+    old one there.
+
+## 0.55.1 (unreleased)
+
+- **The coarse-grained check, RMSD/RMSF and the sampled trajectory no
+  longer read the PDB** when they need not (#141 part 3, first item):
+  - `check_coarse_grained` counts protein atoms against residues in
+    minimal.atoms.tsv when `MmcifAtoms::for_dir` takes the tables (pdbrust's
+    own amino-acid list, so the same rule), else in minimal.pdb.
+  - `get_rmsd_rmsf.py` gets `--atoms minimal.atoms.tsv` when the tables are
+    taken, else `--structure minimal.pdb`.
+  - `sample_trajectory.py` gets no structure: the xtc holds every
+    coordinate the sample is made of.
+  - With a simulation-processing from before
+    https://github.com/MD-Repo/simulation-processing/pull/93, a script that
+    exits 2 (argparse's usage error) is run again the old way, with a
+    warning; any other failure is the script's own and is not retried.
+  - `output_checks` needed no change: a test now pins that a folder without
+    full.pdb and minimal.pdb runs every check and passes.
+
+  Outputs unchanged: rmsd_rmsf.json and sampled.xtc byte-identical on 338
+  real simulations, the coarse-grained verdict the same on 330, and a
+  coarse-grained CA model (MDR00105236, 50 replicates) run end to end.
+
+## 0.55.0 (unreleased)
+
+- **A trajectory whose frames all record one time is taken as having no
+  time axis** (`get_duration`), so a declared `sampling_frequency_ps` sets
+  its spacing. Before, it was refused with "no pair of them advances in
+  time", even when the spacing was declared: MISATO's 16,149 xtcs record
+  0 ps in all 100 frames, and the GROMACS branch reports no time-axis
+  marker, so they came as "unknown" and reached the measurement. Without a
+  declaration the error now says the frames share one time and asks for
+  `sampling_frequency_ps`. Frames that only run backwards are still
+  refused. MDR00006508 with `sampling_frequency_ps = 80` processes:
+  7.92 ns, 0.08 ns per frame.
+
+## 0.54.0 (unreleased)
+
+- **When the atom tables agree with the PDBs, the coordinates are the
+  PDBs'** (`MmcifAtoms::for_dir`; Ken, 2026-12-16), as the chain IDs
+  already were. Frame 1 of an `.xtc` keeps 0.01 A steps, and the PDBs
+  often 0.001 A (minimal is written from cpptraj's fitted frame, full
+  sometimes from a finer source), so since 0.49.0 the mmCIF pair of a real
+  import was rounded by up to 0.005 A on every atom. Frame 1 is still
+  used when the PDBs cannot be read. Real uploads run end to end (AMBER
+  prmtop, NAMD psf, psf with a submitted mmCIF, GROMACS `.tpr`) now give
+  the mmCIF pair of 0.48.0, except the ions' formal charge (0.53.0).
+  The psf and the elements also take these atoms; their output does not
+  change.
+
+## 0.53.0 (unreleased)
+
+- **The PDBs' elements and ion charges come from the atom tables** (#141
+  part 2), for any engine, when the tables are there and agree with the
+  PDBs (`process::elements_in`, before `label_chains_in`): columns 77-80
+  of `full.pdb` and `minimal.pdb` get the table's element (upper case)
+  and formal charge. An atom with no element in the table keeps its
+  columns. Otherwise a `.psf` upload is corrected by `fix_psf_elements`,
+  as before. On 330 real sims:
+  - `.psf` (125): byte-identical to what `fix_psf_elements` writes.
+  - prmtop (100): 59 change, only ions gaining their charge (`NA1+`).
+  - `.tpr` (105): all change: ions gain their charge (`NA1+`, `CL1-`);
+    gmx's mixed-case elements become upper case (`Cl` -> `CL`, `Br` ->
+    `BR`); and MDR00004407's NBL, which gmx wrote as C, becomes N.
+  - Nothing outside columns 77-80 changes.
+  - New: `psf_elements::set_columns`.
+
+## 0.52.0 (unreleased)
+
+- **The psf's bonds come from the atom tables too** (#141 part 2): when
+  the tables are taken (as for the psf's atoms in 0.51.0),
+  `extract_bonds.py` reads `full.atoms.tsv` and frame 1 of `full.xtc`
+  (`--atoms`, `--xtc`; simulation-processing#88) instead of `full.pdb`.
+  An `extract_bonds.py` from before #88 refuses those flags; it is then
+  run again with `--pdb`, so the two can be deployed in either order. On
+  330 real sims the bonds are identical either way.
+  - The psf header of guessed bonds says "full.xtc's distances" when the
+    guess ran on the trajectory.
+
+## 0.51.0 (unreleased)
+
+- **The standard `.psf` pair comes from the topology's atom tables** (#141
+  part 2), when the tables are there and agree with the PDBs, as for the
+  mmCIF (0.49.0) and the chains (0.50.0). Otherwise from the PDBs, as
+  before. The bonds file is the same (`extract_bonds.py` still maps onto
+  `full.pdb`).
+  - Atom names up to the psf's 8 characters (a PDB keeps 4), residue
+    numbers past 9,999 not wrapped, and each atom's element (so its mass)
+    from the topology, not the PDB's element column. Of 330 real sims,
+    329 give a byte-identical psf pair; in MDR00004407 the ligand atom NBL
+    (14.007 Da), which gmx's `full.pdb` calls C, is now N.
+  - Where a file has no chain ID at all, the tables' molecules stand in
+    for the PDB's TER blocks in the segment rule.
+  - A minimal atom is placed in full by the table's `full_index`, not by
+    matching names.
+  - New: `psf_writer::write_psfs_from_tables`; `MmcifAtoms::molecules`.
+
+## 0.50.0 (unreleased)
+
+- **An import's chains come from the topology's atom tables** (#141 part
+  2), when the tables are there and agree with the PDBs (as for the mmCIF
+  in 0.49.0): the chain IDs written into `full.pdb` and `minimal.pdb`, and
+  the chains of `md_chain`, `sequence.fasta` and the ligands' placement.
+  Otherwise everything comes from the PDBs, as before.
+  - A chain the topology names keeps its letter, by the chain rule: a
+    GROMACS `.tpr`'s pdb2gmx chain (`Protein_chain_B`) stays B where gmx
+    wrote the chain blank and it was lettered A (Ken, 2026-12-15). Of 330
+    real sims, 8 change this way (B, G or F instead of A); the rest are
+    the same.
+  - An atom outside every chain (ligand, ion, water) keeps the ID in the
+    PDB unless that is now a chain's: gmx writes a ligand as chain B,
+    which a `.tpr` does not state.
+  - `md_chain`'s residue numbers past 9,999 are no longer wrapped.
+  - New: `process::label_chains_in` (replaces `label_chains` in an
+    import; `standardize` is unchanged), `sequence::set_chain_ids` (the
+    writer `assign_chain_ids` now uses) and `sequence::atoms_in_chains`.
 
 ## 0.49.0 (unreleased)
 

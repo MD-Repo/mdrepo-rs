@@ -44,6 +44,7 @@ use std::{
 use crate::{
     atoms, psf_writer,
     sequence::{self, PolymerType},
+    structure_check,
 };
 
 /// One UniProt range on a chain: positions in the chain's residues (caps
@@ -1091,20 +1092,33 @@ pub struct MmcifAtoms {
     /// Each minimal atom's 0-based index in `full`, when the source says
     /// it (the table's full_index); else found when needed
     in_full: Option<Vec<usize>>,
+    /// Each atom's 1-based molecule (the tables' `molecule` column), full
+    /// then minimal, when the source says it: what a pdb's TER blocks
+    /// tell the psf's segment rule (`psf_writer`)
+    pub molecules: Option<(Vec<usize>, Vec<usize>)>,
 }
 
 impl MmcifAtoms {
-    /// From full.pdb and minimal.pdb
+    /// From full.pdb and minimal.pdb. A pdb whose coordinates do not fit its
+    /// columns is an error (mdrepo-rs#141): gmx prints a value too wide for
+    /// its field as the wider number, the columns run together, and every
+    /// 8-column read would be a number, the wrong one. So `for_dir` takes
+    /// the tables and frame 1 for it, as for any pdb it cannot read.
     pub fn from_pdbs(full_pdb: &Path, min_pdb: &Path) -> Result<MmcifAtoms> {
         let read = |p: &Path| -> Result<atoms::Structure> {
-            atoms::read_pdb(&fs::read_to_string(p)?)
-                .map_err(|e| anyhow!("{}: {e}", p.display()))
+            let text = fs::read_to_string(p)?;
+            let name = p.file_name().unwrap_or_default().to_string_lossy();
+            if let Some(why) = structure_check::unfit_coordinates(&name, &text) {
+                bail!("{why}");
+            }
+            atoms::read_pdb(&text).map_err(|e| anyhow!("{}: {e}", p.display()))
         };
         Ok(MmcifAtoms {
             full: read(full_pdb)?,
             min: read(min_pdb)?,
             source: AtomSource::Pdb,
             in_full: None,
+            molecules: None,
         })
     }
 
@@ -1122,8 +1136,12 @@ impl MmcifAtoms {
                 .map_err(|e| anyhow!("{prefix}: {e}"))?;
             Ok((structure, table))
         };
-        let (mut full, _) = read("full")?;
+        let (mut full, full_table) = read("full")?;
         let (mut min, min_table) = read("minimal")?;
+        let molecule = |t: &atoms::Table| -> Vec<usize> {
+            t.rows.iter().map(|r| r.molecule).collect()
+        };
+        let molecules = Some((molecule(&full_table), molecule(&min_table)));
         let in_full: Vec<usize> =
             min_table.rows.iter().map(|r| r.full_index - 1).collect();
         if let Some(&bad) = in_full.iter().find(|&&f| f >= full.atoms.len()) {
@@ -1154,15 +1172,17 @@ impl MmcifAtoms {
             min,
             source: AtomSource::Table,
             in_full: Some(in_full),
+            molecules,
         })
     }
 
     /// The atoms for the mmCIF pair of a processed trajectory in `dir`:
     /// from the tables (`from_tables`) when they are there, can be read,
-    /// and agree with the pdbs ([`agree`]); else from the pdbs. When the
-    /// pdbs cannot be read (a coordinate too wide for its columns), the
-    /// tables alone. Returns the atoms and, when the tables were there but
-    /// not used, why.
+    /// and agree with the pdbs ([`agree`]), with the pdbs' chain IDs and
+    /// coordinates (0.001 A, where frame 1 of an .xtc has 0.01 A); else
+    /// from the pdbs. When the pdbs cannot be read (a coordinate too wide
+    /// for its columns), the tables alone, with frame 1's coordinates.
+    /// Returns the atoms and, when the tables were there but not used, why.
     pub fn for_dir(
         dir: &Path,
         full_pdb: &Path,
@@ -1193,17 +1213,26 @@ impl MmcifAtoms {
                     agree(&tables.min, &pdbs.min).map_err(|e| format!("minimal: {e}"))
                 }) {
                 Ok(()) => {
-                    // The chains are the pdbs', lettered by process::label_chains:
-                    // md_chain is read from full.pdb, and the file must agree
-                    // with it. The topology's own chains differ from what gmx
-                    // wrote in some (pdb2gmx's chain G where full.pdb is blank;
-                    // ions in chain B where the .tpr has none).
+                    // The chains are the pdbs': in an import,
+                    // process::label_chains_in set them from these tables
+                    // (a ligand outside the chains keeping the pdb's ID),
+                    // and md_chain agrees. For a simulation imported
+                    // before, they are what its md_chain was read from.
+                    //
+                    // So are the coordinates (Ken, 2026-12-16): an .xtc
+                    // keeps 0.01 A steps, and the pdbs often 0.001 A
+                    // (minimal is written from cpptraj's fitted frame, full
+                    // sometimes from a finer source), so frame 1 would
+                    // round every atom by up to 0.005 A. They agree
+                    // within TABLE_PDB_TOLERANCE; frame 1 is used only
+                    // when the pdbs cannot be read.
                     let mut tables = tables;
                     for (t, p) in
                         [(&mut tables.full, &pdbs.full), (&mut tables.min, &pdbs.min)]
                     {
                         for (a, b) in t.atoms.iter_mut().zip(&p.atoms) {
                             a.chain.clone_from(&b.chain);
+                            a.xyz = b.xyz;
                         }
                     }
                     Ok((tables, None))
@@ -1239,9 +1268,10 @@ impl MmcifAtoms {
 /// insertion code; the coordinates within [`TABLE_PDB_TOLERANCE`]. The
 /// first difference, if any.
 ///
-/// The residue numbers are checked because md_chain's are read from
-/// full.pdb: some GROMACS runs number full.pdb from the submitted
-/// structure (ASP 598) and the .tpr from 1.
+/// The residue numbers are checked so that the tables and full.pdb
+/// describe the same residues: before simulation-processing#86 a .tpr's
+/// table was numbered from 1 where full.pdb has the submitted structure's
+/// numbers (ASP 598).
 pub fn agree(table: &atoms::Structure, pdb: &atoms::Structure) -> Result<(), String> {
     if table.atoms.len() != pdb.atoms.len() {
         return Err(format!(
@@ -1292,7 +1322,7 @@ pub fn agree(table: &atoms::Structure, pdb: &atoms::Structure) -> Result<(), Str
 
 // --------------------------------------------------
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn atom(
@@ -1312,7 +1342,7 @@ mod tests {
 
     /// Two identical chains (a homodimer, blank IDs) with a Cys each,
     /// a ligand, and two waters both numbered 1
-    fn dimer() -> String {
+    pub(crate) fn dimer() -> String {
         let mut s =
             "CRYST1   50.000   50.000   50.000  90.00  90.00  90.00 P 1           1\n"
                 .to_string();
@@ -1553,18 +1583,18 @@ mod tests {
     #[test]
     fn a_bad_coordinate_in_full_leaves_neither_file() {
         let (r, f, m) = write_pair(&dimer_with_z(&[2], "********"), &dimer());
-        assert!(r.unwrap_err().to_string().contains("full.pdb: line 3"));
+        let e = r.unwrap_err().to_string();
+        assert!(e.starts_with("full.pdb: 1 of"), "{e}");
+        assert!(e.contains("line 3: columns 47-54 hold \"********\""), "{e}");
         assert!(!f && !m);
     }
 
     #[test]
     fn a_bad_coordinate_in_minimal_removes_the_full_one_too() {
         let (r, f, m) = write_pair(&dimer(), &dimer_with_z(&[2], "********"));
-        assert!(
-            r.unwrap_err()
-                .to_string()
-                .contains("an overflowed coordinate")
-        );
+        let e = r.unwrap_err().to_string();
+        assert!(e.starts_with("minimal.pdb: 1 of"), "{e}");
+        assert!(e.contains("does not fit the PDB format"), "{e}");
         assert!(!f && !m, "full.mmcif must go when minimal.mmcif fails");
     }
 
@@ -1652,7 +1682,7 @@ mod tests {
     use crate::atoms::testing::{table_text, write_xtc};
 
     /// dimer() without its waters: what minimal.pdb holds
-    fn dimer_min() -> String {
+    pub(crate) fn dimer_min() -> String {
         dimer()
             .lines()
             .filter(|l| !l.contains("HOH"))
@@ -1663,7 +1693,7 @@ mod tests {
     /// A processed trajectory's folder: full.pdb and minimal.pdb, and with
     /// `tables` the atom tables and one-frame .xtc files made from the same
     /// atoms (the pdbs' chain IDs left out, as the topology has none)
-    fn processed(full: &str, min: &str, tables: bool) -> tempfile::TempDir {
+    pub(crate) fn processed(full: &str, min: &str, tables: bool) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("full.pdb"), full).unwrap();
         fs::write(dir.path().join("minimal.pdb"), min).unwrap();
@@ -1846,6 +1876,98 @@ mod tests {
         let (atoms, why) = for_dir(dir.path()).unwrap();
         assert_eq!((atoms.source, why), (AtomSource::Table, None));
         assert_eq!(atoms.full.atoms.len(), 24);
+        // with no readable pdb, the coordinates are frame 1's
+        let want = atoms::read_pdb(&dimer()).unwrap().atoms[1].xyz;
+        for (got, want) in atoms.full.atoms[1].xyz.iter().zip(want) {
+            assert!((got - want).abs() < 0.006, "{got} vs {want}");
+        }
+    }
+
+    /// `pdb` with line 3's coordinates as gmx writes ones too wide for
+    /// the columns: run together, no asterisks
+    pub(crate) fn run_together(pdb: &str) -> String {
+        pdb.lines()
+            .enumerate()
+            .map(|(i, l)| {
+                let mut l = l.to_string();
+                if i == 2 {
+                    l.replace_range(30..54, "10508.68010503.81110496.881");
+                }
+                l + "\n"
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_run_together_pdb_leaves_the_tables() {
+        // gmx writes no asterisks: the wider numbers run together, and each
+        // 8-column read is a number. Before, from_pdbs read them, the tables
+        // disagreed, and for_dir took the PDB's wrong coordinates.
+        let full = run_together(&dimer());
+        assert!(atoms::read_pdb(&full).is_ok(), "the plain reader takes it");
+        let dir = processed(&full, &dimer_min(), true);
+        let (atoms, why) = for_dir(dir.path()).unwrap();
+        assert_eq!((atoms.source, why), (AtomSource::Table, None));
+        let want = atoms::read_pdb(&dimer()).unwrap().atoms[1].xyz;
+        for (got, want) in atoms.full.atoms[1].xyz.iter().zip(want) {
+            assert!((got - want).abs() < 0.006, "{got} vs {want}");
+        }
+        // and the pair is written from them
+        let input = MmcifInput::default();
+        let (fc, mc) = (dir.path().join("f.mmcif"), dir.path().join("m.mmcif"));
+        write_mmcif_pair(&atoms, None, &fc, &mc, &input).unwrap();
+        assert!(!fs::read_to_string(&fc).unwrap().contains("10508.68"));
+    }
+
+    #[test]
+    fn tables_that_agree_take_the_pdbs_finer_coordinates() {
+        // An .xtc keeps 0.01 A steps; the pdb's 0.003 is kept, so the
+        // mmCIF pair is the one the pdbs give (Ken, 2026-12-16)
+        let (full, min) = (
+            lettered(&dimer_with_z(&[1, 2], "0.003")),
+            lettered(&dimer_min()),
+        );
+        let dir = processed(&full, &min, true);
+        // frame 1 says 0.000 for both
+        let frame = MmcifAtoms::from_tables(dir.path()).unwrap();
+        assert_eq!(
+            (frame.full.atoms[0].xyz[2], frame.full.atoms[1].xyz[2]),
+            (0.0, 0.0)
+        );
+
+        let (atoms, why) = for_dir(dir.path()).unwrap();
+        assert_eq!((atoms.source, why), (AtomSource::Table, None));
+        assert_eq!(
+            (atoms.full.atoms[0].xyz[2], atoms.full.atoms[1].xyz[2]),
+            (0.003, 0.003)
+        );
+
+        let input = MmcifInput {
+            entry_id: "MDR00000001".into(),
+            ..Default::default()
+        };
+        let out = |name: &str| dir.path().join(name);
+        write_mmcif_pair(&atoms, None, &out("t.full"), &out("t.min"), &input).unwrap();
+        write_mmcifs(
+            &out("full.pdb"),
+            &out("minimal.pdb"),
+            None,
+            &out("p.full"),
+            &out("p.min"),
+            &input,
+        )
+        .unwrap();
+        for (t, p) in [("t.full", "p.full"), ("t.min", "p.min")] {
+            assert_eq!(
+                fs::read_to_string(out(t)).unwrap(),
+                fs::read_to_string(out(p)).unwrap()
+            );
+        }
+        assert!(
+            fs::read_to_string(out("t.full"))
+                .unwrap()
+                .contains(" 0.003 ")
+        );
     }
 
     #[test]

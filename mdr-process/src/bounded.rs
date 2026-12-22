@@ -148,7 +148,16 @@ mod tests {
             let inflight = InFlight::default();
             map_bounded((0..20).collect(), n, |_: usize| {
                 inflight.enter();
-                thread::sleep(Duration::from_millis(3));
+                // Hold each call until n are inside at once, rather than
+                // sleeping a fixed 3 ms and hoping they overlap: on a busy
+                // host the workers could start too far apart, and the
+                // "all n used" check failed (3 of 6 full runs, 12-18).
+                // The deadline only ends a wait that a broken
+                // map_bounded, running fewer than n, would never end.
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while inflight.max() < n && std::time::Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(1));
+                }
                 inflight.leave();
             });
             assert!(inflight.max() <= n, "n={n}: max {}", inflight.max());

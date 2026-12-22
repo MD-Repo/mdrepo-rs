@@ -1452,6 +1452,32 @@ pub fn update_simulation(
         .get_result(conn)
 }
 
+/// Write a simulation's RMSD/RMSF row, replacing every column of an
+/// existing one (null residues included)
+pub fn upsert_simulation_rmsd_rmsf(
+    conn: &mut PgConnection,
+    row: &SimulationRmsdRmsf,
+) -> QueryResult<SimulationRmsdRmsf> {
+    diesel::insert_into(md_simulation_rmsd_rmsf::table)
+        .values(row)
+        .on_conflict(md_simulation_rmsd_rmsf::simulation_id)
+        .do_update()
+        .set(row)
+        .returning(SimulationRmsdRmsf::as_returning())
+        .get_result(conn)
+}
+
+pub fn get_simulation_rmsd_rmsf(
+    conn: &mut PgConnection,
+    simulation_id: i64,
+) -> QueryResult<Option<SimulationRmsdRmsf>> {
+    md_simulation_rmsd_rmsf::table
+        .find(simulation_id)
+        .select(SimulationRmsdRmsf::as_select())
+        .first(conn)
+        .optional()
+}
+
 pub fn delete_simulation(conn: &mut PgConnection, rid: i64) -> QueryResult<usize> {
     diesel::delete(md_simulation::table.find(rid)).execute(conn)
 }
@@ -2623,6 +2649,23 @@ pub fn find_processed_file_id(
         .optional()
 }
 
+/// A simulation's processed file of one type (e.g. "Minimal trajectory"),
+/// the lowest id when there are several.
+pub fn find_processed_file_by_type(
+    conn: &mut PgConnection,
+    sim_id: i64,
+    type_name: &str,
+) -> QueryResult<Option<ProcessedFile>> {
+    use crate::schema::md_processed_file::dsl::*;
+    md_processed_file
+        .filter(simulation_id.eq(sim_id))
+        .filter(file_type.eq(type_name))
+        .order(id.asc())
+        .select(ProcessedFile::as_select())
+        .first(conn)
+        .optional()
+}
+
 /// Uploaded-file id by `(simulation_id, filename)`.
 pub fn find_uploaded_file_id(
     conn: &mut PgConnection,
@@ -2845,4 +2888,109 @@ pub fn set_chain_order(
     diesel::update(c::md_chain.find(rid))
         .set(c::chain_order.eq(order))
         .execute(conn)
+}
+
+// ── promote (mdr-process promote) ─────────────────────────────────────────────
+
+/// The production id a staging simulation was promoted to
+/// (`md_simulation.promoted_to_production_id`, md-repo-app 0316). An error,
+/// not None, on a database without the column.
+pub fn get_promoted_to(
+    conn: &mut PgConnection,
+    sim_id: i64,
+) -> QueryResult<Option<i64>> {
+    md_simulation::table
+        .find(sim_id)
+        .select(md_simulation::promoted_to_production_id)
+        .first(conn)
+}
+
+/// Mark a staging simulation promoted to production `prod_id`. Only an
+/// unmarked simulation, or one marked with the same id, is written: a
+/// simulation is promoted once. Returns the rows updated (0 or 1).
+pub fn set_promoted_to(
+    conn: &mut PgConnection,
+    sim_id: i64,
+    prod_id: i64,
+) -> QueryResult<usize> {
+    let n = diesel::update(
+        md_simulation::table.find(sim_id).filter(
+            md_simulation::promoted_to_production_id
+                .is_null()
+                .or(md_simulation::promoted_to_production_id.eq(prod_id)),
+        ),
+    )
+    .set(md_simulation::promoted_to_production_id.eq(prod_id))
+    .execute(conn)?;
+    if n == 0 {
+        return Err(diesel::result::Error::NotFound);
+    }
+    Ok(n)
+}
+
+/// The related group a simulation is in, if any
+pub fn find_related_group(
+    conn: &mut PgConnection,
+    sim_id: i64,
+) -> QueryResult<Option<RelatedGroup>> {
+    md_related_simulation::table
+        .inner_join(
+            md_related_group::table
+                .on(md_related_group::id.eq(md_related_simulation::group_id)),
+        )
+        .filter(md_related_simulation::simulation_id.eq(sim_id))
+        .select(RelatedGroup::as_select())
+        .first(conn)
+        .optional()
+}
+
+/// The simulations of a related group, by id
+pub fn list_related_simulation_ids(
+    conn: &mut PgConnection,
+    group_id: i64,
+) -> QueryResult<Vec<i64>> {
+    md_related_simulation::table
+        .filter(md_related_simulation::group_id.eq(group_id))
+        .order(md_related_simulation::simulation_id.asc())
+        .select(md_related_simulation::simulation_id)
+        .load(conn)
+}
+
+/// The group with this topology MD5, if any (unique where set)
+pub fn find_related_group_by_topology(
+    conn: &mut PgConnection,
+    md5: &str,
+) -> QueryResult<Option<RelatedGroup>> {
+    md_related_group::table
+        .filter(md_related_group::topology_md5.eq(md5))
+        .select(RelatedGroup::as_select())
+        .first(conn)
+        .optional()
+}
+
+pub fn insert_related_group(
+    conn: &mut PgConnection,
+    new: NewRelatedGroup,
+) -> QueryResult<RelatedGroup> {
+    diesel::insert_into(md_related_group::table)
+        .values(&new)
+        .returning(RelatedGroup::as_returning())
+        .get_result(conn)
+}
+
+/// Put a simulation in a group. A simulation already in this group is left
+/// as it is; one in another group is an error (the unique constraint).
+pub fn add_related_simulation(
+    conn: &mut PgConnection,
+    new: NewRelatedSimulation,
+) -> QueryResult<()> {
+    if let Some(g) = find_related_group(conn, new.simulation_id)?
+        && g.id == new.group_id
+    {
+        return Ok(());
+    }
+    diesel::insert_into(md_related_simulation::table)
+        .values(&new)
+        .execute(conn)
+        .map(|_| ())
 }

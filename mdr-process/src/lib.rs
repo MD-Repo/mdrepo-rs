@@ -1,6 +1,7 @@
 pub mod atoms;
 pub mod backfill;
 pub mod backfill_declared;
+pub mod backfill_rmsf;
 pub mod backfill_uniprot;
 pub mod bounded;
 pub mod import;
@@ -9,6 +10,8 @@ pub mod mmcif_writer;
 pub mod output_checks;
 pub mod pdb_coords;
 pub mod process;
+pub mod promote;
+pub mod promote_files;
 pub mod psf_elements;
 pub mod psf_writer;
 pub mod reference;

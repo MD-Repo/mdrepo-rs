@@ -54,7 +54,7 @@
 //!
 //!   - `residues`: each residue's chemical-component code. Force-field names
 //!     for protonation states and termini are folded to the parent
-//!     (`HIE`/`HSD` -> `HIS`, `CYX` -> `CYS`, `NALA`/`CALA` -> `ALA`,
+//!     (`HIE`/`HSD`/`HSC` -> `HIS`, `CYX` -> `CYS`, `NALA`/`CALA` -> `ALA`,
 //!     `DA5` -> `DA`, `RA3` -> `A`), so one protein simulated two ways is one
 //!     `md_polymer` row. Anything else keeps its name (`MSE`, `CGU`, `SEP`).
 //!   - `sequence`: one letter per residue. A modified residue takes its
@@ -276,7 +276,7 @@ impl Residue {
     fn named_family(&self) -> Option<u8> {
         if nucleic_by_name(&self.name).is_some() {
             Some(1)
-        } else if one_letter(&canonical(&self.name)).is_some() {
+        } else if amino_by_name(&self.name) {
             Some(0)
         } else {
             None
@@ -293,7 +293,7 @@ impl Residue {
                 rna: rna.unwrap_or(self.has_o2),
             };
         }
-        let amino_name = one_letter(&canonical(name)).is_some();
+        let amino_name = amino_by_name(name);
         // A coarse-grained amino acid is one CA bead
         if self.num_atoms == 1 && !(amino_name && self.ca.is_some()) {
             return Kind::Ion;
@@ -568,6 +568,21 @@ pub fn chains_of(structure: &atoms::Structure) -> Vec<Chain> {
     Structure::of(structure).chains
 }
 
+/// For each atom of a structure, whether it is in one of its polymer
+/// chains (caps included), as [`chain_letters`] decides
+pub fn atoms_in_chains(structure: &atoms::Structure) -> Vec<bool> {
+    let s = Structure::of(structure);
+    let mut out = vec![false; structure.atoms.len()];
+    for (res, chain) in s.residues.iter().zip(&s.chain_of) {
+        if chain.is_some() {
+            for slot in &mut out[res.first_atom..res.first_atom + res.num_atoms] {
+                *slot = true;
+            }
+        }
+    }
+    out
+}
+
 /// A structure's residues, and the chains made of them
 struct Structure {
     residues: Vec<Residue>,
@@ -654,7 +669,7 @@ fn make_chain(cell: Option<&Cell>, run: &[&Residue]) -> Option<Chain> {
     if body.len() == 1
         && n_cap.is_none()
         && c_cap.is_none()
-        && one_letter(&canonical(&body[0].name)).is_none()
+        && !amino_by_name(&body[0].name)
     {
         return None;
     }
@@ -944,7 +959,12 @@ pub struct Blob {
 /// residue whose writer split one atom off under another number (1mf4's
 /// `O.co`, residue 12 beside residue 120) is still read whole.
 pub fn find_blobs(text: &str, expected: &Formula) -> Result<Vec<Blob>> {
-    let structure = Structure::read(text)?;
+    Ok(find_blobs_of(&atoms::read_pdb(text)?, expected))
+}
+
+/// [`find_blobs`] on a structure's atoms (the topology's tables, mdrepo-rs#141)
+pub fn find_blobs_of(atoms: &atoms::Structure, expected: &Formula) -> Vec<Blob> {
+    let structure = Structure::of(atoms);
     let mut blobs = vec![];
     let mut i = 0;
     let res = &structure.residues;
@@ -974,7 +994,7 @@ pub fn find_blobs(text: &str, expected: &Formula) -> Result<Vec<Blob>> {
         }
         i = j;
     }
-    Ok(blobs)
+    blobs
 }
 
 // --------------------------------------------------
@@ -1147,14 +1167,24 @@ pub fn assign_chain_ids(text: &str) -> Result<Labeled> {
         return Ok(Labeled::SeveralModels);
     }
     let structure = atoms::read_pdb(text)?;
-    let num_atoms = structure.atoms.len();
     let (atom_id, num_chains) = match chain_letters(&structure) {
         Lettering::Kept => return Ok(Labeled::Kept),
         Lettering::NoChains => return Ok(Labeled::NoChains),
         Lettering::TooManyChains(n) => return Ok(Labeled::TooManyChains(n)),
         Lettering::Done { ids, chains } => (ids, chains),
     };
+    Ok(Labeled::Done {
+        text: set_chain_ids(text, &atom_id)?,
+        chains: num_chains,
+    })
+}
 
+/// PDB text with each ATOM/HETATM record's chain ID (column 22) set to
+/// `ids`, one per atom in file order (' ' for blank), and each TER record
+/// to the ID of the atom before it. Only the first MODEL is read and only
+/// column 22 changes; line endings are kept. An error unless `ids` has one
+/// ID per atom.
+pub fn set_chain_ids(text: &str, ids: &[char]) -> Result<String> {
     // `line` with column 22 set to `id`, unless it is already
     let set_column = |line: &str, id: char| -> Result<String> {
         let (body, end) = match line.strip_suffix("\r\n") {
@@ -1198,7 +1228,9 @@ pub fn assign_chain_ids(text: &str) -> Result<Labeled> {
             in_model = false;
         }
         if in_model && (line.starts_with("ATOM  ") || line.starts_with("HETATM")) {
-            let id = atom_id[i];
+            let Some(&id) = ids.get(i) else {
+                bail!("{} chain IDs for more atoms", ids.len());
+            };
             i += 1;
             last = Some(id);
             out.push_str(&set_column(line, id)?);
@@ -1216,13 +1248,10 @@ pub fn assign_chain_ids(text: &str) -> Result<Labeled> {
             out.push_str(line);
         }
     }
-    if i != num_atoms {
-        bail!("read {num_atoms} atoms but rewrote {i}");
+    if i != ids.len() {
+        bail!("{} chain IDs for {i} atoms", ids.len());
     }
-    Ok(Labeled::Done {
-        text: out,
-        chains: num_chains,
-    })
+    Ok(out)
 }
 
 // --------------------------------------------------
@@ -1278,8 +1307,10 @@ pub fn canonical(name: &str) -> String {
     // Amber, CHARMM, GROMOS and OPLS names, from each force field's residue
     // database (the GROMACS `aminoacids.rtp` files and Amber's `leaprc`s)
     let parent = match name.as_str() {
-        "HID" | "HIE" | "HIP" | "HSD" | "HSE" | "HSP" | "HISD" | "HISE" | "HISH"
-        | "HIS1" | "HIS2" | "HISA" | "HISB" => "HIS",
+        // HSC: the older CHARMM name for the charged histidine (HSP now);
+        // see NAMED_LIKE_A_LIGAND
+        "HID" | "HIE" | "HIP" | "HSD" | "HSE" | "HSP" | "HSC" | "HISD" | "HISE"
+        | "HISH" | "HIS1" | "HIS2" | "HISA" | "HISB" => "HIS",
         "CYX" | "CYM" | "CYN" | "CYS1" | "CYS2" | "CYSH" => "CYS",
         "ASH" | "ASPH" | "ASPP" => "ASP",
         "ASN1" => "ASN",
@@ -1306,6 +1337,20 @@ pub fn canonical(name: &str) -> String {
         }
     };
     parent.to_string()
+}
+
+/// Force-field amino-acid names that are also a PDB chemical component of
+/// another kind: `HSC` is CHARMM's charged histidine and the PDB's
+/// (S)-3-hydroxydecanoyl-CoA. By name alone, such a residue is not an amino
+/// acid; one with a backbone (N, CA, C) still is, by its atoms, and then
+/// `canonical` and `one_letter` read it as the force field's residue
+const NAMED_LIKE_A_LIGAND: [&str; 1] = ["HSC"];
+
+/// An amino acid by its name alone: one with a letter, unless the name is
+/// also a ligand's (NAMED_LIKE_A_LIGAND)
+fn amino_by_name(name: &str) -> bool {
+    one_letter(&canonical(name)).is_some()
+        && !NAMED_LIKE_A_LIGAND.contains(&name.to_uppercase().as_str())
 }
 
 fn is_standard_amino(code: &str) -> bool {
@@ -1401,7 +1446,7 @@ pub fn one_letter(name: &str) -> Option<char> {
         // Protonation and tautomer states
         "ASH" => 'D',
         "GLH" => 'E',
-        "HID" | "HIE" | "HIP" | "HSD" | "HSE" | "HSP" => 'H',
+        "HID" | "HIE" | "HIP" | "HSD" | "HSE" | "HSP" | "HSC" => 'H',
         // Cysteine family
         "CYX" | "CYM" | "CYN" | "CME" | "CSO" | "CSS" | "CSX" | "OCS" => 'C',
         // Phosphorylated
@@ -1696,7 +1741,7 @@ mod tests {
         assert_eq!(got.len(), text.len());
         for (a, b) in text.lines().zip(got.lines()).filter(|(a, _)| a.len() > 22) {
             assert_eq!(a.len(), b.len());
-            assert_eq!(a[..21], b[..21]);
+            assert_eq!(a.get(..21), b.get(..21));
             assert_eq!(a[22..], b[22..]);
         }
         // Read back: the same chains, now with their letters
@@ -2185,6 +2230,96 @@ mod tests {
         let got = chains(&chain(&mut s, "HIE CYX ASH HSD", "A", 1, 0.0));
         assert_eq!(residues_of(&got[0]), ["HIS", "CYS", "ASP", "HIS"]);
         assert_eq!(got[0].sequence, "HCDH");
+    }
+
+    #[test]
+    fn charmm_hsc_folds_to_histidine() {
+        // MDR00021559 and 72 more: HSC, CHARMM's older name for the charged
+        // histidine, came out X with its own md_polymer key
+        let mut s = 0;
+        let got = chains(&chain(&mut s, "MET HSC ALA HSP", "A", 1, 0.0));
+        assert_eq!(got.len(), 1);
+        assert_eq!(residues_of(&got[0]), ["MET", "HIS", "ALA", "HIS"]);
+        assert_eq!(got[0].sequence, "MHAH");
+    }
+
+    #[test]
+    fn hsc_and_hsp_give_the_same_polymer() {
+        let mut s = 0;
+        let hsc = chains(&chain(&mut s, "GLY HSC SER", "A", 1, 0.0));
+        let hsp = chains(&chain(&mut s, "GLY HSP SER", "A", 1, 0.0));
+        let his = chains(&chain(&mut s, "GLY HIS SER", "A", 1, 0.0));
+        assert_eq!(hsc[0].residues, hsp[0].residues);
+        assert_eq!(hsc[0].residues, his[0].residues);
+        assert_eq!(hsc[0].sequence, his[0].sequence);
+    }
+
+    #[test]
+    fn hsc_names_and_letter() {
+        assert_eq!(canonical("HSC"), "HIS");
+        assert_eq!(canonical("hsc"), "HIS");
+        assert_eq!(one_letter("HSC"), Some('H'));
+        assert_eq!(one_letter(&canonical("HSC")), Some('H'));
+    }
+
+    #[test]
+    fn a_name_shared_with_a_ligand_is_not_an_amino_acid_by_name() {
+        assert!(amino_by_name("HSP"));
+        assert!(amino_by_name("HIS"));
+        assert!(!amino_by_name("HSC"));
+        assert!(!amino_by_name("hsc"));
+        // Each such name has a letter, or the guard would do nothing
+        for name in NAMED_LIKE_A_LIGAND {
+            assert!(one_letter(&canonical(name)).is_some(), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_coa_named_hsc_stays_a_ligand() {
+        // The PDB's HSC is (S)-3-hydroxydecanoyl-CoA: no N-CA-C backbone.
+        // Next to a protein it must not join the chain or make one.
+        let mut s = 0;
+        let mut lines = chain(&mut s, "MET ALA GLY", "A", 1, 0.0);
+        for (i, (name, xyz)) in [
+            ("S1P", [11.4, 8.0, 0.0]),
+            ("C1", [12.9, 8.0, 0.0]),
+            ("O1", [13.5, 9.1, 0.0]),
+            ("C2", [13.6, 6.7, 0.0]),
+            ("P1A", [16.0, 6.7, 0.0]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            lines.push(hetatm(atom(80 + i as i32, name, "HSC", "B", 1, xyz)));
+        }
+        let got = chains(&lines);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(residues_of(&got[0]), ["MET", "ALA", "GLY"]);
+        assert_eq!(got[0].sequence, "MAG");
+    }
+
+    #[test]
+    fn a_lone_coa_named_hsc_makes_no_chain() {
+        let lines: Vec<String> = [("C1", 0.0), ("O1", 1.2), ("C2", 2.4), ("S1P", 3.9)]
+            .iter()
+            .enumerate()
+            .map(|(i, (name, x))| {
+                hetatm(atom(i as i32 + 1, name, "HSC", "A", 1, [*x, 0.0, 0.0]))
+            })
+            .collect();
+        assert!(chains(&lines).is_empty());
+    }
+
+    #[test]
+    fn real_charmm_hsc_from_mdr00021559() {
+        // Residues 843-845 of MDR00021559's minimal.pdb: LEU, HSC with H on
+        // both ND1 and NE2 (charged), LEU, all hydrogens as written
+        let text = include_str!("../tests/inputs/charmm/MDR00021559-hsc.pdb");
+        let got = chains_from_text(text).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(residues_of(&got[0]), ["LEU", "HIS", "LEU"]);
+        assert_eq!(got[0].sequence, "LHL");
+        assert_eq!((got[0].first_residue, got[0].last_residue), (843, 845));
     }
 
     #[test]
@@ -2995,5 +3130,120 @@ mod tests {
         let got = chains(&lines);
         assert_eq!(got.len(), 1);
         assert_eq!(residues_of(&got[0]), ["MET", "ALA"]);
+    }
+
+    // ---- set_chain_ids, atoms_in_chains (mdrepo-rs#141)
+
+    /// A three-residue backbone chain (chain ID `id`), a water, and TER
+    /// after the chain
+    fn chain_and_water(id: char, end: &str) -> String {
+        let mut lines = vec![];
+        let mut s = 0;
+        for (i, res) in ["MET", "ALA", "GLY"].iter().enumerate() {
+            for (name, dx) in [("N", 0.0), ("CA", 1.2), ("C", 2.47)] {
+                s += 1;
+                lines.push(format!(
+                    "ATOM  {s:>5} {name:<4} {res:>3} {id}{:>4}    {:>8.3}{:>8.3}{:>8.3}  1.00  0.00",
+                    i + 1,
+                    3.8 * i as f64 + dx,
+                    0.0,
+                    0.0
+                ));
+            }
+        }
+        lines.push(format!("TER   {:>5}      GLY {id}   3", s + 1));
+        lines.push(format!(
+            "HETATM{:>5} O    HOH {id}   9    {:>8.3}{:>8.3}{:>8.3}  1.00  0.00",
+            s + 2,
+            300.0,
+            0.0,
+            0.0
+        ));
+        lines.push("END".into());
+        lines.join(end) + end
+    }
+
+    #[test]
+    fn set_chain_ids_sets_column_22_and_the_ter_after() {
+        let text = chain_and_water(' ', "\n");
+        let mut ids = vec!['G'; 9];
+        ids.push('W');
+        let out = set_chain_ids(&text, &ids).unwrap();
+        assert_eq!(out, chain_and_water('G', "\n").replace("HOH G", "HOH W"));
+        // only column 22 changed
+        for (a, b) in text.lines().zip(out.lines()) {
+            assert_eq!(a.len(), b.len());
+            assert_eq!(a.get(..21), b.get(..21));
+            assert_eq!(a.get(22..), b.get(22..));
+        }
+    }
+
+    #[test]
+    fn set_chain_ids_keeps_crlf() {
+        let text = chain_and_water('A', "\r\n");
+        let out = set_chain_ids(&text, &['B'; 10]).unwrap();
+        assert_eq!(out, chain_and_water('B', "\r\n"));
+    }
+
+    #[test]
+    fn set_chain_ids_to_blank() {
+        let text = chain_and_water('A', "\n");
+        let out = set_chain_ids(&text, &[' '; 10]).unwrap();
+        assert_eq!(out, chain_and_water(' ', "\n"));
+    }
+
+    #[test]
+    fn set_chain_ids_unchanged_is_the_same_text() {
+        let text = chain_and_water('A', "\n");
+        assert_eq!(set_chain_ids(&text, &['A'; 10]).unwrap(), text);
+    }
+
+    #[test]
+    fn set_chain_ids_wants_one_id_per_atom() {
+        let text = chain_and_water('A', "\n");
+        let few = set_chain_ids(&text, &['A'; 9]).unwrap_err().to_string();
+        assert!(few.contains("9 chain IDs for more atoms"), "{few}");
+        let many = set_chain_ids(&text, &['A'; 11]).unwrap_err().to_string();
+        assert!(many.contains("11 chain IDs for 10 atoms"), "{many}");
+    }
+
+    #[test]
+    fn set_chain_ids_reads_only_the_first_model() {
+        let one = chain_and_water('A', "\n").replace("END\n", "");
+        let text =
+            format!("MODEL        1\n{one}ENDMDL\nMODEL        2\n{one}ENDMDL\n");
+        let out = set_chain_ids(&text, &['C'; 10]).unwrap();
+        let (first, second) = out.split_once("MODEL        2").unwrap();
+        assert!(first.contains("MET C   1"));
+        assert!(second.contains("MET A   1"));
+    }
+
+    #[test]
+    fn assign_chain_ids_is_set_chain_ids_with_the_rule() {
+        let text = chain_and_water(' ', "\n");
+        let Labeled::Done { text: out, chains } = assign_chain_ids(&text).unwrap()
+        else {
+            panic!("not lettered");
+        };
+        assert_eq!(chains, 1);
+        let Lettering::Done { ids, .. } =
+            chain_letters(&atoms::read_pdb(&text).unwrap())
+        else {
+            panic!("not lettered");
+        };
+        assert_eq!(out, set_chain_ids(&text, &ids).unwrap());
+    }
+
+    #[test]
+    fn atoms_in_chains_marks_the_chain_not_the_water() {
+        let s = atoms::read_pdb(&chain_and_water('A', "\n")).unwrap();
+        let mut expected = vec![true; 9];
+        expected.push(false);
+        assert_eq!(atoms_in_chains(&s), expected);
+    }
+
+    #[test]
+    fn atoms_in_chains_of_nothing() {
+        assert!(atoms_in_chains(&atoms::Structure::default()).is_empty());
     }
 }

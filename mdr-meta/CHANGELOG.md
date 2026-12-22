@@ -4,6 +4,17 @@ Notable user-facing changes to `mdr-meta`. Each entry here becomes the
 GitHub release note for that version (see `.github/workflows/release.yml`)
 -- write it before tagging, not after.
 
+## 0.3.34
+
+### A native binary for Macs with Apple Silicon
+
+Releases now include `mdr-meta-aarch64-apple-darwin.tar.gz`, for M-series
+Macs. Before, only the Intel build was published, so `mdr-meta upgrade` on
+an M-series Mac stopped with ``No asset found for target:
+`aarch64-apple-darwin` ``. From an older version on such a Mac, install
+this one by hand (download it from the release page, or `cargo install`
+from source); after that, `mdr-meta upgrade` works. Nothing else changes.
+
 ## 0.3.33
 
 ### The structure file may be an mmCIF
@@ -25,6 +36,14 @@ a structure format processing can read`.
 `mdr-meta gen` finds a `.cif`/`.mmcif` (gzipped or not) as the structure,
 but picks it only when the directory holds no other structure file, so a
 PDB entry fetched for reference is not taken for the simulated system.
+
+### `mdr-meta upgrade` no longer needs OpenSSL
+
+`mdr-meta upgrade` now uses rustls for HTTPS instead of the system's
+OpenSSL, so the Linux binary no longer links `libssl`/`libcrypto` and runs
+where they are missing (a minimal container, for example). Upgrading works
+as before: it downloads the newest release for your platform and replaces
+the running binary.
 
 ## 0.3.32
 

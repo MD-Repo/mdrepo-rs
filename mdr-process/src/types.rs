@@ -99,6 +99,14 @@ pub enum Command {
     /// reprocessing; any other field changing is refused
     UpdateMetadata(UpdateMetadataArgs),
 
+    /// Publish staging simulations on production under new ids: copy their
+    /// rows, move their iRODS collection and previews, write the new id
+    /// into their mmCIFs and mark them promoted on staging
+    /// (MD-Repo/mdrepo-agent#138). Rerun to finish one that stopped half
+    /// way. Prints the staging-to-production id mapping as JSON on stdout;
+    /// the log goes to stderr
+    Promote(PromoteArgs),
+
     /// Use ticket ID to download and process
     Ticket(TicketArgs),
 
@@ -130,6 +138,11 @@ pub enum Command {
     /// Check md_simulation_uniprot's links against the simulations' chains,
     /// add those that pass to the polymers, and report those that do not
     BackfillDeclaredUniprot(BackfillDeclaredUniprotArgs),
+
+    /// Recompute RMSD and RMSF, with each RMSF value's residue, for
+    /// simulations imported before 0.56.0 (#169), from their processed
+    /// minimal.pdb and minimal.xtc; writes md_simulation_rmsd_rmsf only
+    BackfillRmsf(BackfillRmsfArgs),
 
     /// Add chemical components to the residue-formula table
     /// (mdr-process/data/residue-formulas.tsv) from the PDB's CCD; rebuild
@@ -252,6 +265,51 @@ pub struct BackfillArgs {
     /// chains) as an import of that file would write them
     #[arg(long)]
     pub replace_chains: bool,
+}
+
+// --------------------------------------------------
+#[derive(Debug, Parser)]
+pub struct BackfillRmsfArgs {
+    /// Simulation IDs, one per line (106496 or MDR00106496); blank lines
+    /// and # comments are skipped
+    #[arg(value_name = "IDS")]
+    pub input: PathBuf,
+
+    /// Server whose database and iRODS release folder to use
+    #[arg(short, long, value_name = "SERVER")]
+    pub server: Server,
+
+    /// Recompute and compare, write the report, but write no database
+    #[arg(short, long)]
+    pub dry_run: bool,
+
+    /// The report: one row per simulation
+    #[arg(short, long, value_name = "FILE")]
+    pub out: PathBuf,
+
+    /// Where to download each simulation's files (default:
+    /// $MDREPO_WORK_DIR/backfill-rmsf)
+    #[arg(short, long, value_name = "DIR")]
+    pub work_dir: Option<PathBuf>,
+
+    /// Script directory (default: $SCRIPT_DIR)
+    #[arg(long, value_name = "DIR")]
+    pub script_dir: Option<PathBuf>,
+
+    /// Skip a simulation whose minimal trajectory is larger than this
+    #[arg(long, value_name = "BYTES",
+          default_value_t = crate::backfill_rmsf::DEFAULT_MAX_BYTES)]
+    pub max_bytes: u64,
+
+    /// Write the new values even when they do not agree with the stored
+    /// ones (by default those are reported and left alone)
+    #[arg(long)]
+    pub allow_changed: bool,
+
+    /// Keep each simulation's downloads and rmsd_rmsf.json, so a later run
+    /// over the same --work-dir reuses them
+    #[arg(long)]
+    pub keep_files: bool,
 }
 
 // --------------------------------------------------
@@ -611,6 +669,37 @@ pub struct UpdateMetadataArgs {
 }
 
 // --------------------------------------------------
+#[derive(Debug, Parser)]
+pub struct PromoteArgs {
+    /// Staging simulation ids, e.g. 4934 or MDR00004934
+    #[arg(
+        value_name = "SIM_ID",
+        required = true,
+        value_parser = crate::promote::parse_simulation_id
+    )]
+    pub simulation_ids: Vec<i64>,
+
+    /// Make the production simulations public, once their files are in
+    /// place; they are private without it
+    #[arg(long)]
+    pub public: bool,
+
+    /// Read staging and production and say what would be done; change
+    /// nothing
+    #[arg(short, long)]
+    pub dry_run: bool,
+
+    /// simulation-processing's python directory, whose `.env` reaches the
+    /// media host [default: $SCRIPT_DIR]
+    #[arg(short('S'), long, value_name = "SCRIPT_DIR")]
+    pub script_dir: Option<PathBuf>,
+
+    /// Where the mmCIFs are rewritten [default: the system temp directory]
+    #[arg(short, long, value_name = "WORK_DIR")]
+    pub work_dir: Option<PathBuf>,
+}
+
+// --------------------------------------------------
 #[derive(Debug, Clone, clap::ValueEnum, strum_macros::Display)]
 pub enum Server {
     #[value(name = "prod")]
@@ -705,15 +794,16 @@ pub struct ProcessTrajectoryArgs<'a> {
 #[derive(Debug)]
 #[cfg_attr(test, derive(Default))]
 pub struct ProcessedTrajectory {
-    pub full_gro: PathBuf,
     pub full_pdb: PathBuf,
     /// The standard topology beside full.pdb and minimal.pdb (graph only);
     /// None for coarse-grained systems, or when it could not be written
     pub full_psf: Option<PathBuf>,
     pub min_psf: Option<PathBuf>,
     pub full_xtc: PathBuf,
-    pub min_gro: PathBuf,
     pub min_pdb: PathBuf,
+    /// The working minimal.mmcif this run wrote (`process::write_work_mmcifs`,
+    /// mdrepo-rs#141); None when it could not be written
+    pub min_mmcif: Option<PathBuf>,
     pub min_xtc: PathBuf,
     pub sampled_xtc: PathBuf,
     pub thumbnail_png: PathBuf,
@@ -733,6 +823,11 @@ pub struct ProcessedTrajectory {
     pub source_has_time_axis: Option<bool>,
     pub is_coarse_grained: bool,
 
+    /// mdrepo-rs#141: why full.pdb and minimal.pdb were set aside and are
+    /// not published (`process::set_aside_unfit_pdbs`), or None when they
+    /// are
+    pub pdbs_unpublished: Option<String>,
+
     /// For the submitter: what this replicate's processing could not do
     /// and left as it was, e.g. a `.psf` whose elements could not be read.
     pub warnings: Vec<String>,
@@ -751,6 +846,40 @@ pub struct ProcessedTarball {
 pub struct RmsdRmsf {
     pub rmsd: Vec<f64>,
     pub rmsf: Vec<f64>,
+
+    /// The residue of each `rmsf` value. Absent from an `rmsd_rmsf.json`
+    /// written before mdrepo-rs#169, whose RMSF may also be thinned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rmsf_residues: Option<RmsfResidues>,
+}
+
+// --------------------------------------------------
+/// The residue each RMSF value was measured on, as `get_rmsd_rmsf.py`
+/// writes it: four lists parallel to the values (mdrepo-rs#169). The site
+/// uses them to tie a point on the RMSF chart to a residue in the viewer.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RmsfResidues {
+    /// chainID, else segid, else empty
+    pub chains: Vec<String>,
+    /// The residue number as the topology states it
+    pub numbers: Vec<i32>,
+    pub insertion_codes: Vec<String>,
+    pub names: Vec<String>,
+}
+
+impl RmsfResidues {
+    /// One entry in every list for each of `num_values` RMSF values
+    pub fn fits(&self, num_values: usize) -> bool {
+        [
+            self.chains.len(),
+            self.numbers.len(),
+            self.insertion_codes.len(),
+            self.names.len(),
+        ]
+        .iter()
+        .all(|&n| n == num_values)
+    }
 }
 
 // --------------------------------------------------
@@ -1007,6 +1136,11 @@ pub struct ExportSimulation {
     pub rmsd_values: Vec<f64>,
 
     pub rmsf_values: Vec<f64>,
+
+    /// The residue of each `rmsf_values` entry; None for RMSF computed
+    /// before mdrepo-rs#169, which then stores no residues
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rmsf_residues: Option<RmsfResidues>,
 
     pub duration: f64,
 

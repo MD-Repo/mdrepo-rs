@@ -200,6 +200,24 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    md_related_group (id) {
+        id -> Int8,
+        topology_md5 -> Nullable<Varchar>,
+        created_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    md_related_simulation (id) {
+        id -> Int8,
+        group_id -> Int8,
+        simulation_id -> Int8,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     md_replicate (id) {
         id -> Int8,
         trajectory_file_name -> Varchar,
@@ -221,8 +239,6 @@ diesel::table! {
         creation_date -> Timestamptz,
         software_id -> Nullable<Int8>,
         md_repo_ticket_id -> Nullable<Int8>,
-        rmsd_values -> Nullable<Array<Float8>>,
-        rmsf_values -> Nullable<Array<Float8>>,
         is_placeholder -> Bool,
         contributor_id -> Nullable<Int8>,
         unique_file_hash_string -> Nullable<Text>,
@@ -242,6 +258,20 @@ diesel::table! {
         irods_ticket -> Nullable<Varchar>,
         superseding_simulation_id -> Nullable<Int4>,
         is_agent_imported -> Bool,
+        promoted_to_production_id -> Nullable<Int8>,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    md_simulation_rmsd_rmsf (simulation_id) {
+        simulation_id -> Int8,
+        rmsd_values -> Array<Float8>,
+        rmsf_values -> Array<Float8>,
+        chain_labels -> Nullable<Array<Text>>,
+        residue_numbers -> Nullable<Array<Int4>>,
+        insertion_codes -> Nullable<Array<Text>>,
+        residue_names -> Nullable<Array<Text>>,
     }
 }
 
@@ -451,11 +481,14 @@ diesel::allow_tables_to_appear_in_same_query!(
     md_polymer_uniprot,
     md_processed_file,
     md_pub,
+    md_related_group,
+    md_related_simulation,
     md_replicate,
     md_simulation,
     md_simulation_collection,
     md_simulation_creator,
     md_simulation_pub,
+    md_simulation_rmsd_rmsf,
     md_software,
     md_solute,
     md_submission_completed_event,

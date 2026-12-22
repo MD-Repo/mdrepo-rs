@@ -36,6 +36,12 @@ jobs:
             os: ubuntu-latest
           - target: x86_64-apple-darwin
             os: macos-latest
+          # Apple Silicon. Without it `mdr-meta upgrade` on an M-series Mac
+          # failed: "No asset found for target: `aarch64-apple-darwin`"
+          # (12-18, v0.3.33). macos-latest is itself arm64, so this one
+          # builds natively.
+          - target: aarch64-apple-darwin
+            os: macos-latest
           - target: x86_64-pc-windows-msvc
             os: windows-latest
     runs-on: ${{ matrix.os }}

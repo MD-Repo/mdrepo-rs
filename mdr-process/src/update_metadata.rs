@@ -306,8 +306,6 @@ description = "sd integrator"
             creation_date: Utc::now(),
             software_id: None,
             md_repo_ticket_id: None,
-            rmsd_values: None,
-            rmsf_values: None,
             is_placeholder: false,
             contributor_id: None,
             unique_file_hash_string: None,
