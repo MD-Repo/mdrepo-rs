@@ -6,7 +6,7 @@ use mdr_process::{
     backfill, backfill_declared, backfill_rmsf, backfill_uniprot, output_checks,
     process, promote, replicates, reprocess, residue_formulas, sequence, ticket,
     types::{Cli, Command, LogLevel},
-    validate,
+    update_metadata, validate,
 };
 use std::{env, fs, fs::File, io::BufWriter, path::PathBuf};
 use which::which;
@@ -116,6 +116,11 @@ fn run(args: Cli) -> Result<()> {
         }
         Command::Reprocess(args) => {
             reprocess::reprocess(args)?;
+            info!("Finished");
+            Ok(())
+        }
+        Command::UpdateMetadata(args) => {
+            update_metadata::update_metadata(args)?;
             info!("Finished");
             Ok(())
         }

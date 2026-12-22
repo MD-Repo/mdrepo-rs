@@ -22,5 +22,6 @@ pub mod sequence;
 pub mod structure_check;
 pub mod ticket;
 pub mod types;
+pub mod update_metadata;
 pub mod validate;
 pub mod xtc_box;

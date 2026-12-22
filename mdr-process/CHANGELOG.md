@@ -11,6 +11,24 @@ Bump the version in `mdr-process/Cargo.toml` in the same PR as the change:
   database or iRODS, or in its command line;
 - **patch** (0.2.0 -> 0.2.1) for everything else.
 
+## 0.65.0 (unreleased)
+
+- **`update-metadata` replaces a simulation's metadata text without
+  reprocessing it.** `mdr-process update-metadata SIM_ID --meta FILE`
+  updates the description, run commands, force field, force-field comments
+  and protonation method in `md_simulation`, and replaces the
+  `mdrepo-metadata.toml` uploaded beside the original files with one
+  `gocmd put --verify_checksum`, then its size and md5 in
+  `md_uploaded_file`. The new file is compared field by field with the
+  uploaded one, and any other difference is refused, naming the fields: a
+  file for another simulation, a changed ligand, ID, contributor or software
+  version, a missing or changed alias (which `promote` matches on), or the
+  short description (the title in `full.mmcif` and `minimal.mmcif`). The
+  uploaded file is not fetched when the md5 recorded for it already equals
+  the new file's. `--dry-run` says what would change. A wrong sentence in
+  about 500 PNNL descriptions on staging would otherwise have cost a full
+  reprocess of each.
+
 ## 0.64.0 (unreleased)
 
 - **The ligands are always found in the working minimal.mmcif** (#141), not

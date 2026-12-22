@@ -93,6 +93,13 @@ pub enum Command {
     /// Reprocess an existing simulation
     Reprocess(ReprocessArgs),
 
+    /// Replace an existing simulation's metadata text (description, run
+    /// commands, force field and its comments, protonation method) in the
+    /// database and its uploaded mdrepo-metadata.toml, without reprocessing;
+    /// a difference from the uploaded file in any other field (including the
+    /// short description, which is the mmCIF title, and the alias) is refused
+    UpdateMetadata(UpdateMetadataArgs),
+
     /// Publish staging simulations on production under new ids: copy their
     /// rows, move their iRODS collection and previews, write the new id
     /// into their mmCIFs and mark them promoted on staging
@@ -632,6 +639,34 @@ pub struct ReprocessArgs {
     /// Streams python-irodsclient may open for a single `put`
     #[arg(long, value_name = "N", default_value_t = DEFAULT_PUSH_TRANSFER_THREADS)]
     pub transfer_threads: usize,
+}
+
+// --------------------------------------------------
+#[derive(Debug, Parser)]
+pub struct UpdateMetadataArgs {
+    /// Simulation ID
+    #[arg(value_name = "SIM_ID")]
+    pub simulation_id: String,
+
+    /// The corrected mdrepo-metadata.toml
+    #[arg(short, long, value_name = "META")]
+    pub meta: PathBuf,
+
+    /// Server
+    #[arg(short, long, value_name = "SERVER", default_value = "staging")]
+    pub server: Server,
+
+    /// Check the metadata as an agent import's (see `process --agent-imported`)
+    #[arg(long)]
+    pub agent_imported: bool,
+
+    /// Allow metadata with no PDB or UniProt IDs
+    #[arg(long)]
+    pub no_id: bool,
+
+    /// Say what would change and write nothing
+    #[arg(short, long)]
+    pub dry_run: bool,
 }
 
 // --------------------------------------------------
