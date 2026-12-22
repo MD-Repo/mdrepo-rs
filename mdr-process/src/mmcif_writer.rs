@@ -44,6 +44,7 @@ use std::{
 use crate::{
     atoms, psf_writer,
     sequence::{self, PolymerType},
+    structure_check,
 };
 
 /// One UniProt range on a chain: positions in the chain's residues (caps
@@ -1098,11 +1099,19 @@ pub struct MmcifAtoms {
 }
 
 impl MmcifAtoms {
-    /// From full.pdb and minimal.pdb
+    /// From full.pdb and minimal.pdb. A pdb whose coordinates do not fit its
+    /// columns is an error (mdrepo-rs#141): gmx prints a value too wide for
+    /// its field as the wider number, the columns run together, and every
+    /// 8-column read would be a number, the wrong one. So `for_dir` takes
+    /// the tables and frame 1 for it, as for any pdb it cannot read.
     pub fn from_pdbs(full_pdb: &Path, min_pdb: &Path) -> Result<MmcifAtoms> {
         let read = |p: &Path| -> Result<atoms::Structure> {
-            atoms::read_pdb(&fs::read_to_string(p)?)
-                .map_err(|e| anyhow!("{}: {e}", p.display()))
+            let text = fs::read_to_string(p)?;
+            let name = p.file_name().unwrap_or_default().to_string_lossy();
+            if let Some(why) = structure_check::unfit_coordinates(&name, &text) {
+                bail!("{why}");
+            }
+            atoms::read_pdb(&text).map_err(|e| anyhow!("{}: {e}", p.display()))
         };
         Ok(MmcifAtoms {
             full: read(full_pdb)?,
@@ -1313,7 +1322,7 @@ pub fn agree(table: &atoms::Structure, pdb: &atoms::Structure) -> Result<(), Str
 
 // --------------------------------------------------
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn atom(
@@ -1333,7 +1342,7 @@ mod tests {
 
     /// Two identical chains (a homodimer, blank IDs) with a Cys each,
     /// a ligand, and two waters both numbered 1
-    fn dimer() -> String {
+    pub(crate) fn dimer() -> String {
         let mut s =
             "CRYST1   50.000   50.000   50.000  90.00  90.00  90.00 P 1           1\n"
                 .to_string();
@@ -1574,18 +1583,18 @@ mod tests {
     #[test]
     fn a_bad_coordinate_in_full_leaves_neither_file() {
         let (r, f, m) = write_pair(&dimer_with_z(&[2], "********"), &dimer());
-        assert!(r.unwrap_err().to_string().contains("full.pdb: line 3"));
+        let e = r.unwrap_err().to_string();
+        assert!(e.starts_with("full.pdb: 1 of"), "{e}");
+        assert!(e.contains("line 3: columns 47-54 hold \"********\""), "{e}");
         assert!(!f && !m);
     }
 
     #[test]
     fn a_bad_coordinate_in_minimal_removes_the_full_one_too() {
         let (r, f, m) = write_pair(&dimer(), &dimer_with_z(&[2], "********"));
-        assert!(
-            r.unwrap_err()
-                .to_string()
-                .contains("an overflowed coordinate")
-        );
+        let e = r.unwrap_err().to_string();
+        assert!(e.starts_with("minimal.pdb: 1 of"), "{e}");
+        assert!(e.contains("does not fit the PDB format"), "{e}");
         assert!(!f && !m, "full.mmcif must go when minimal.mmcif fails");
     }
 
@@ -1673,7 +1682,7 @@ mod tests {
     use crate::atoms::testing::{table_text, write_xtc};
 
     /// dimer() without its waters: what minimal.pdb holds
-    fn dimer_min() -> String {
+    pub(crate) fn dimer_min() -> String {
         dimer()
             .lines()
             .filter(|l| !l.contains("HOH"))
@@ -1684,7 +1693,7 @@ mod tests {
     /// A processed trajectory's folder: full.pdb and minimal.pdb, and with
     /// `tables` the atom tables and one-frame .xtc files made from the same
     /// atoms (the pdbs' chain IDs left out, as the topology has none)
-    fn processed(full: &str, min: &str, tables: bool) -> tempfile::TempDir {
+    pub(crate) fn processed(full: &str, min: &str, tables: bool) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("full.pdb"), full).unwrap();
         fs::write(dir.path().join("minimal.pdb"), min).unwrap();
@@ -1872,6 +1881,42 @@ mod tests {
         for (got, want) in atoms.full.atoms[1].xyz.iter().zip(want) {
             assert!((got - want).abs() < 0.006, "{got} vs {want}");
         }
+    }
+
+    /// `pdb` with line 3's coordinates as gmx writes ones too wide for
+    /// the columns: run together, no asterisks
+    pub(crate) fn run_together(pdb: &str) -> String {
+        pdb.lines()
+            .enumerate()
+            .map(|(i, l)| {
+                let mut l = l.to_string();
+                if i == 2 {
+                    l.replace_range(30..54, "10508.68010503.81110496.881");
+                }
+                l + "\n"
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_run_together_pdb_leaves_the_tables() {
+        // gmx writes no asterisks: the wider numbers run together, and each
+        // 8-column read is a number. Before, from_pdbs read them, the tables
+        // disagreed, and for_dir took the PDB's wrong coordinates.
+        let full = run_together(&dimer());
+        assert!(atoms::read_pdb(&full).is_ok(), "the plain reader takes it");
+        let dir = processed(&full, &dimer_min(), true);
+        let (atoms, why) = for_dir(dir.path()).unwrap();
+        assert_eq!((atoms.source, why), (AtomSource::Table, None));
+        let want = atoms::read_pdb(&dimer()).unwrap().atoms[1].xyz;
+        for (got, want) in atoms.full.atoms[1].xyz.iter().zip(want) {
+            assert!((got - want).abs() < 0.006, "{got} vs {want}");
+        }
+        // and the pair is written from them
+        let input = MmcifInput::default();
+        let (fc, mc) = (dir.path().join("f.mmcif"), dir.path().join("m.mmcif"));
+        write_mmcif_pair(&atoms, None, &fc, &mc, &input).unwrap();
+        assert!(!fs::read_to_string(&fc).unwrap().contains("10508.68"));
     }
 
     #[test]

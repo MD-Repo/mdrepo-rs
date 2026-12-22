@@ -11,6 +11,40 @@ Bump the version in `mdr-process/Cargo.toml` in the same PR as the change:
   database or iRODS, or in its command line;
 - **patch** (0.2.0 -> 0.2.1) for everything else.
 
+## 0.61.0 (unreleased)
+
+- **A PDB that cannot hold the coordinates is not published** (#141). gmx
+  writes a coordinate past 9999.999 A as the wider number, so the fixed
+  columns run together and every reader takes the wrong numbers with no
+  error (cpptraj writes asterisks). Right after conversion,
+  `set_aside_unfit_pdbs` checks full.pdb and minimal.pdb
+  (`structure_check::unfit_coordinates`, first model). When either does
+  not fit and the topology's atom tables are there, both are renamed
+  `<name>.unpublished` with the reason in `pdbs_unpublished.txt`; they are
+  left out of the processed files (no `md_processed_file` row, no iRODS or
+  media copy), and the submitter is told. Without the tables (a GROMACS
+  upload with no usable .top or .tpr) the PDBs are the only record of the
+  atom names, so processing stops with a message that says so.
+- **A working mmCIF pair right after conversion**, from the atoms
+  `MmcifAtoms::for_dir` takes, with no database input; the import still
+  writes the published pair over it with the entry id and ligands. The
+  thumbnail is drawn from it (`--format mmcif`), falling back to
+  minimal.pdb when the mmCIF cannot be drawn and the PDB is published.
+- `MmcifAtoms::from_pdbs` refuses a PDB whose coordinates do not fit, so
+  `for_dir` and everything that uses it (chains, the coarse-grained check,
+  the standard .psf, the mmCIF, RMSD/RMSF's atom table) takes the tables.
+  Before, a run-together PDB disagreed with the tables and was taken over
+  them.
+- The replicate topology comparison and the matching of declared sequence
+  ligands to molecules (`sequence::find_blobs_of`) read the tables when the
+  PDBs were set aside.
+- For a simulation whose PDBs were set aside, ligand inference
+  (`mol_id.py`) reads the working minimal.mmcif. That needs a
+  simulation-processing whose mol_id.py reads an mmCIF (gemmi, and ligands
+  past 9999.999 A); with an older one no ligand is found. Every other
+  simulation still gives it minimal.pdb.
+- A re-run that finds the outputs converted accepts set-aside PDBs.
+
 ## 0.60.0 (unreleased)
 
 - **`promote`: publish staging simulations on production**

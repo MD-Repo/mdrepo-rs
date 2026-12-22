@@ -1,6 +1,7 @@
 use crate::{
     import::{self, ImportOpts},
     mmcif_writer, output_checks, psf_elements, psf_writer, reference, sequence,
+    structure_check,
     ticket::dsn_for,
     types::{
         CheckedLigand, DoiAuthor, DoiPaper, Duration, Export, ExportSimulation,
@@ -178,6 +179,10 @@ pub fn process(args: &ProcessArgs) -> Result<ProcessResult> {
         if !warnings.contains(warning) {
             warnings.push(warning.clone());
         }
+    }
+    // mdrepo-rs#141: only the example replicate's pdbs are published
+    if let Some(why) = &example_trajectory.pdbs_unpublished {
+        warnings.push(why.clone());
     }
 
     let (simulation, import_warnings, blast_elapsed) =
@@ -890,6 +895,114 @@ fn missing_outputs_error(
 }
 
 // --------------------------------------------------
+/// Where `set_aside_unfit_pdbs` says why the pdbs were set aside, so that a
+/// run finding the outputs already converted knows it too
+pub const PDBS_UNPUBLISHED: &str = "pdbs_unpublished.txt";
+
+/// The name a set-aside pdb is kept under (not published, not read)
+pub fn unpublished_name(pdb: &Path) -> PathBuf {
+    let mut name = pdb.file_name().unwrap_or_default().to_os_string();
+    name.push(".unpublished");
+    pdb.with_file_name(name)
+}
+
+/// Whether both atom tables are in `dir`
+pub fn has_atom_tables(dir: &Path) -> bool {
+    ["full.atoms.tsv", "minimal.atoms.tsv"]
+        .iter()
+        .all(|f| dir.join(f).is_file())
+}
+
+// --------------------------------------------------
+/// mdrepo-rs#141: full.pdb and minimal.pdb are published only when they hold
+/// the converted coordinates. gmx prints a value too wide for a PDB field as
+/// the wider number, so the columns run together and every later read takes
+/// the wrong numbers with no error (cpptraj writes asterisks). When either
+/// pdb does not fit (`structure_check::unfit_coordinates`), both are renamed
+/// `<name>.unpublished` and the reason is kept in `PDBS_UNPUBLISHED`; every
+/// step then takes the atoms from the topology's tables and the
+/// trajectories, and the simulation gets no PDB files (Ken, 2026-12-21).
+///
+/// Returns the reason, for the submitter, or None when the pdbs are kept.
+/// Without the tables (a GROMACS upload with no .tpr) the pdbs are the only
+/// record of the atoms' names, so an unfit pdb stops processing.
+pub fn set_aside_unfit_pdbs(
+    dir: &Path,
+    full_pdb: &Path,
+    min_pdb: &Path,
+) -> Result<Option<String>> {
+    let marker = dir.join(PDBS_UNPUBLISHED);
+    if marker.is_file() && !full_pdb.exists() && !min_pdb.exists() {
+        return Ok(Some(fs::read_to_string(&marker)?.trim().to_string()));
+    }
+    let mut problems = vec![];
+    for pdb in [full_pdb, min_pdb] {
+        let name = pdb.file_name().unwrap_or_default().to_string_lossy();
+        let text =
+            fs::read_to_string(pdb).map_err(|e| anyhow!("{}: {e}", pdb.display()))?;
+        if let Some(why) = structure_check::unfit_coordinates(&name, &text) {
+            problems.push(why);
+        }
+    }
+    if problems.is_empty() {
+        if marker.is_file() {
+            fs::remove_file(&marker)?;
+        }
+        return Ok(None);
+    }
+    if !has_atom_tables(dir) {
+        bail!(
+            "The converted coordinates do not fit the PDB format (-999.999 to \
+             9999.999 A), and with no topology atom tables (a GROMACS upload \
+             with no .tpr) the PDBs are the only record of the atoms' names, so \
+             this simulation cannot be processed. Uploading a .tpr with it \
+             would let it through. {}",
+            problems.join(" ")
+        );
+    }
+    let why = format!(
+        "full.pdb and minimal.pdb were not published: the coordinates do not \
+         fit the PDB format (-999.999 to 9999.999 A). The mmCIF files hold the \
+         structure instead. {}",
+        problems.join(" ")
+    );
+    for pdb in [full_pdb, min_pdb] {
+        fs::rename(pdb, unpublished_name(pdb))?;
+    }
+    fs::write(&marker, format!("{why}\n"))?;
+    warn!("{why}");
+    Ok(Some(why))
+}
+
+// --------------------------------------------------
+/// mdrepo-rs#141: the working mmCIF pair, written right after conversion
+/// from the atoms `MmcifAtoms::for_dir` takes (the tables when they agree
+/// with the pdbs or the pdbs are set aside; else the pdbs), with no
+/// database input. The steps that need a structure file read it. The import
+/// writes the published pair over it, with the entry id and the placed
+/// ligands (`add_import_mmcifs`).
+pub fn write_work_mmcifs(
+    dir: &Path,
+    full_pdb: &Path,
+    min_pdb: &Path,
+) -> Result<(PathBuf, PathBuf)> {
+    let (full, min) = (dir.join("full.mmcif"), dir.join("minimal.mmcif"));
+    let (atoms, why) = mmcif_writer::MmcifAtoms::for_dir(dir, full_pdb, min_pdb)?;
+    match &why {
+        Some(why) => debug!("Working mmCIF from the pdbs: {why}"),
+        None => debug!("Working mmCIF from {:?}", atoms.source),
+    }
+    mmcif_writer::write_mmcif_pair(
+        &atoms,
+        None,
+        &full,
+        &min,
+        &mmcif_writer::MmcifInput::default(),
+    )?;
+    Ok((full, min))
+}
+
+// --------------------------------------------------
 /// The last `n` lines of `text`, after a note of how many came before when
 /// any did; trailing blank lines are not counted
 fn last_lines(text: &str, n: usize) -> String {
@@ -906,18 +1019,28 @@ fn last_lines(text: &str, n: usize) -> String {
 }
 
 // --------------------------------------------------
+/// `structure` is minimal.mmcif (`format` Some("mmcif"), mdrepo-rs#141) or
+/// minimal.pdb (None)
 pub fn make_thumbnail(
     thumbnail: &Path,
     sampled_trajectory: &Path,
-    min_pdb: &Path,
+    structure: &Path,
+    format: Option<&str>,
     script_dir: &Path,
     uv: &Path,
 ) -> Result<()> {
     if file_exists(thumbnail) {
         debug!("Thumbnail exists");
     } else {
-        debug!("Creating thumbnail");
-        render_preview(thumbnail, sampled_trajectory, min_pdb, None, script_dir, uv)?;
+        debug!("Creating thumbnail from {}", structure.display());
+        render_preview(
+            thumbnail,
+            sampled_trajectory,
+            structure,
+            format,
+            script_dir,
+            uv,
+        )?;
     }
     Ok(())
 }
@@ -1226,7 +1349,12 @@ pub fn process_trajectory(args: ProcessTrajectoryArgs) -> Result<ProcessedTrajec
     // directory converted before 0.19.0) nothing may claim to know.
     let source_has_time_axis: Option<bool>;
 
-    if full_min_files.iter().all(|f| file_exists(f)) {
+    // Converted before: every output, or every one but the pdbs when they
+    // were set aside (`set_aside_unfit_pdbs`)
+    let set_aside = trajectory_dir.join(PDBS_UNPUBLISHED).is_file();
+    if full_min_files.iter().all(|f| {
+        file_exists(f) || (set_aside && f.extension().is_some_and(|e| e == "pdb"))
+    }) {
         debug!(
             r#"Full/minimal files all exist for "{}""#,
             args.trajectory_file_name
@@ -1417,6 +1545,10 @@ pub fn process_trajectory(args: ProcessTrajectoryArgs) -> Result<ProcessedTrajec
     let thumbnail_png = trajectory_dir.join("thumbnail.png");
     let full_xtc_size = fs::metadata(&full_xtc)?.len();
 
+    // mdrepo-rs#141: pdbs that cannot hold the coordinates are set aside
+    // before anything reads or rewrites them; the tables stand in for them
+    let pdbs_unpublished = set_aside_unfit_pdbs(&trajectory_dir, &full_pdb, &min_pdb)?;
+
     // The elements and ion charges of both pdbs: from the topology's atom
     // tables when they agree with the pdbs (mdrepo-rs#141), for any engine.
     // Else, from a .psf: cpptraj takes a .psf atom's element from its mass,
@@ -1424,7 +1556,9 @@ pub fn process_trajectory(args: ProcessTrajectoryArgs) -> Result<ProcessedTrajec
     // -- the ligand inference, the sequence, the thumbnail -- reads these
     // two files.
     let top = args.input_dir.join(args.topology_file_name);
-    let mut warnings = if elements_in(&trajectory_dir, &full_pdb, &min_pdb)?.is_some() {
+    let mut warnings = if pdbs_unpublished.is_some() {
+        vec![]
+    } else if elements_in(&trajectory_dir, &full_pdb, &min_pdb)?.is_some() {
         vec![]
     } else if psf_elements::is_psf(&top) {
         psf_elements::fix_psf_elements(&top, &[&full_pdb, &min_pdb])?
@@ -1434,10 +1568,27 @@ pub fn process_trajectory(args: ProcessTrajectoryArgs) -> Result<ProcessedTrajec
 
     // MDR-106: letter blank chain columns, before anything reads the chains
     // (the psf's segments, md_chain's labels); from the topology's atom
-    // tables when they agree with the pdbs (mdrepo-rs#141)
-    warnings.extend(label_chains_in(&trajectory_dir, &full_pdb, &min_pdb)?);
+    // tables when they agree with the pdbs (mdrepo-rs#141). Set-aside pdbs
+    // are not lettered: nothing reads them.
+    // (Their note is the example replicate's, in `process`: only its pdbs
+    // would have been published.)
+    if pdbs_unpublished.is_none() {
+        warnings.extend(label_chains_in(&trajectory_dir, &full_pdb, &min_pdb)?);
+    }
 
     let is_coarse_grained = check_coarse_grained(&full_pdb, &min_pdb)?;
+
+    // mdrepo-rs#141: the working mmCIF pair, after the chains are lettered,
+    // for the steps that need a structure file. With the pdbs set aside it
+    // is the only one, so it must be written.
+    let min_mmcif = match write_work_mmcifs(&trajectory_dir, &full_pdb, &min_pdb) {
+        Ok((_, min)) => Some(min),
+        Err(e) if pdbs_unpublished.is_none() => {
+            warn!("No working mmCIF; the steps read minimal.pdb: {e}");
+            None
+        }
+        Err(e) => bail!("No working mmCIF, and the pdbs were set aside: {e}"),
+    };
 
     // The standard .psf pair, after the element fix above (its masses come
     // from the elements). Not yet a published file: a failure is a warning.
@@ -1489,13 +1640,33 @@ pub fn process_trajectory(args: ProcessTrajectoryArgs) -> Result<ProcessedTrajec
         "Refusing to publish",
     )?;
 
-    make_thumbnail(
-        &thumbnail_png,
-        &sampled_xtc,
-        &min_pdb,
-        args.script_dir,
-        args.uv,
-    )?;
+    // From the working mmCIF; from minimal.pdb when it is published and the
+    // mmCIF could not be drawn (a simulation-processing before #99)
+    let drawn = match &min_mmcif {
+        Some(mmcif) => make_thumbnail(
+            &thumbnail_png,
+            &sampled_xtc,
+            mmcif,
+            Some("mmcif"),
+            args.script_dir,
+            args.uv,
+        ),
+        None => Err(anyhow!("no working mmCIF")),
+    };
+    if let Err(e) = drawn {
+        if pdbs_unpublished.is_some() {
+            return Err(e);
+        }
+        warn!("Thumbnail from minimal.pdb: {e}");
+        make_thumbnail(
+            &thumbnail_png,
+            &sampled_xtc,
+            &min_pdb,
+            None,
+            args.script_dir,
+            args.uv,
+        )?;
+    }
 
     let trajectory_file_stem = Path::new(&args.trajectory_file_name)
         .file_stem()
@@ -1525,6 +1696,7 @@ pub fn process_trajectory(args: ProcessTrajectoryArgs) -> Result<ProcessedTrajec
         directory_name: trajectory_dir.to_string_lossy().to_string(),
         is_coarse_grained,
         source_has_time_axis,
+        pdbs_unpublished,
         warnings,
     })
 }
@@ -1893,7 +2065,7 @@ pub fn standardize(
         "needed, no sampled.xtc".to_string()
     } else {
         let _ = fs::remove_file(&thumbnail);
-        match make_thumbnail(&thumbnail, &sampled, &min_pdb, script_dir, uv) {
+        match make_thumbnail(&thumbnail, &sampled, &min_pdb, None, script_dir, uv) {
             Ok(()) => "rendered".to_string(),
             Err(e) => format!("failed: {e}"),
         }
@@ -2709,7 +2881,7 @@ fn place_sequence_ligands(
         })
         .collect();
 
-    let mut pdb_text: Option<String> = None;
+    let mut structure: Option<crate::atoms::Structure> = None;
     let mut used_blobs: HashSet<usize> = HashSet::new();
     'ligands: for (num, ligand) in ligands.iter().enumerate() {
         let (Some(seq), Some(seq_type)) = (&ligand.sequence, ligand.sequence_type)
@@ -2763,13 +2935,15 @@ fn place_sequence_ligands(
             Ok(candidates) => candidates,
             Err(e) => unplaced!(e),
         };
-        if pdb_text.is_none() {
-            pdb_text = Some(read_file(full_pdb)?);
+        if structure.is_none() {
+            structure = Some(full_structure(full_pdb)?);
         }
         let mut found = None;
         for expected in &candidates {
-            let blobs =
-                sequence::find_blobs(pdb_text.as_deref().unwrap_or(""), expected)?;
+            let blobs = match &structure {
+                Some(atoms) => sequence::find_blobs_of(atoms, expected),
+                None => vec![],
+            };
             if let Some(blob) =
                 blobs.iter().find(|b| !used_blobs.contains(&b.first_atom))
             {
@@ -3021,6 +3195,36 @@ fn structure_chains(
 }
 
 // --------------------------------------------------
+/// The structure `mol_id.py` finds the ligands in: minimal.pdb, or the
+/// working minimal.mmcif when the pdbs were set aside because they cannot
+/// hold the coordinates (mdrepo-rs#141; mol_id.py reads an mmCIF from
+/// simulation-processing#104, with gemmi)
+fn ligand_structure(example: &ProcessedTrajectory) -> PathBuf {
+    if example.pdbs_unpublished.is_some() {
+        Path::new(&example.directory_name).join("minimal.mmcif")
+    } else {
+        example.min_pdb.clone()
+    }
+}
+
+// --------------------------------------------------
+/// The full system's atoms: from the topology's tables when
+/// `MmcifAtoms::for_dir` takes them (they agree with the pdbs, or the pdbs
+/// were set aside: mdrepo-rs#141), else from `full_pdb`
+fn full_structure(full_pdb: &Path) -> Result<crate::atoms::Structure> {
+    let dir = full_pdb.parent().unwrap_or(Path::new("."));
+    let min_pdb = dir.join("minimal.pdb");
+    if let Ok((atoms, None)) =
+        mmcif_writer::MmcifAtoms::for_dir(dir, full_pdb, &min_pdb)
+        && atoms.source == mmcif_writer::AtomSource::Table
+    {
+        return Ok(atoms.full);
+    }
+    crate::atoms::read_pdb(&read_file(full_pdb)?)
+        .map_err(|e| anyhow!("{}: {e}", full_pdb.display()))
+}
+
+// --------------------------------------------------
 /// Build the simulation payload, write it to `import.json`, and return it along
 /// with the warnings collected on the way.
 pub fn make_import_json(
@@ -3071,7 +3275,7 @@ pub fn make_import_json(
         (vec![], vec![], vec![])
     } else {
         get_inferred_ligands(
-            &args.example_trajectory.min_pdb,
+            &ligand_structure(args.example_trajectory),
             args.processed_dir,
             args.script_dir,
             args.uv,
@@ -3544,6 +3748,14 @@ fn collect_processed_files(
     {
         outputs.push(("Processed topology", full_psf));
         outputs.push(("Minimal topology", min_psf));
+    }
+    // mdrepo-rs#141: pdbs that cannot hold the coordinates are not published
+    // (not listed, so no md_processed_file row, no iRODS copy, no media copy)
+    if example_trajectory.pdbs_unpublished.is_some() {
+        outputs.retain(|(_, path)| {
+            *path != &example_trajectory.full_pdb
+                && *path != &example_trajectory.min_pdb
+        });
     }
 
     for (file_type, path) in &outputs {
@@ -5763,7 +5975,7 @@ esac
         let pdb = d.join("minimal.pdb");
         fs::write(&pdb, "END\n").unwrap();
         let (uv, sp) = fake_preview_uv(d, "old");
-        make_thumbnail(&thumb, &xtc, &pdb, &sp, &uv).unwrap();
+        make_thumbnail(&thumb, &xtc, &pdb, None, &sp, &uv).unwrap();
         assert_eq!(
             fs::read_to_string(&thumb).unwrap(),
             format!("drawn from {}", pdb.display())
@@ -5778,7 +5990,7 @@ esac
         let (dir, thumb, _, xtc) = redraw_folder();
         let d = dir.path();
         let (uv, sp) = fake_preview_uv(d, "new");
-        make_thumbnail(&thumb, &xtc, &d.join("minimal.pdb"), &sp, &uv).unwrap();
+        make_thumbnail(&thumb, &xtc, &d.join("minimal.pdb"), None, &sp, &uv).unwrap();
         assert_eq!(
             fs::read_to_string(&thumb).unwrap(),
             "drawn from minimal.pdb"
@@ -6861,6 +7073,57 @@ END
         Ok(())
     }
 
+    /// mdrepo-rs#141: mol_id.py reads minimal.pdb, or the working mmCIF
+    /// when the pdbs were set aside
+    #[test]
+    fn ligands_are_found_in_the_mmcif_when_the_pdbs_were_set_aside() {
+        let rep = Path::new("/x/rep_1");
+        let mut traj = fake_trajectory(rep, "run.xtc");
+        assert_eq!(ligand_structure(&traj), rep.join("minimal.pdb"));
+        traj.pdbs_unpublished = Some("too wide".into());
+        assert_eq!(ligand_structure(&traj), rep.join("minimal.mmcif"));
+    }
+
+    /// mdrepo-rs#141: set-aside pdbs are not listed, so they get no
+    /// md_processed_file row and are not copied to iRODS or the media host
+    #[test]
+    fn set_aside_pdbs_are_not_published() -> Result<()> {
+        let dir = tempdir()?;
+        let rep = dir.path().join("rep_1");
+        fs::create_dir_all(&rep)?;
+        for name in [
+            "full.gro",
+            "full.xtc",
+            "minimal.gro",
+            "minimal.xtc",
+            "sampled.xtc",
+            "thumbnail.png",
+        ] {
+            fs::write(rep.join(name), name)?;
+        }
+        let mut traj = fake_trajectory(&rep, "run.xtc");
+        // listed, the missing pdbs would be an error
+        assert!(collect_processed_files(dir.path(), &traj, &[]).is_err());
+        traj.pdbs_unpublished = Some("too wide".into());
+        let names: Vec<String> = collect_processed_files(dir.path(), &traj, &[])?
+            .into_iter()
+            .map(|f| f.name)
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "full.gro",
+                "full.xtc",
+                "minimal.gro",
+                "minimal.xtc",
+                "sampled.xtc",
+                "thumbnail.png"
+            ]
+        );
+        assert!(!dir.path().join("full.pdb").exists(), "no link left");
+        Ok(())
+    }
+
     /// A `ProcessedTrajectory` whose files all sit in `rep_dir`, which is how
     /// `process_trajectory` builds the real ones.
     fn fake_trajectory(rep_dir: &Path, file_name: &str) -> ProcessedTrajectory {
@@ -6884,6 +7147,7 @@ END
             directory_name: rep_dir.to_string_lossy().to_string(),
             source_has_time_axis: Some(true),
             is_coarse_grained: false,
+            pdbs_unpublished: None,
             warnings: vec![],
         }
     }
@@ -10000,5 +10264,247 @@ mod output_check_tests {
             check_replicate_outputs(processed.path(), &t).unwrap(),
             Vec::<String>::new()
         );
+    }
+}
+
+// --------------------------------------------------
+/// mdrepo-rs#141: pdbs that cannot hold the coordinates are set aside, and
+/// every step takes the atoms from the topology's tables instead
+#[cfg(test)]
+mod unfit_pdb_tests {
+    use super::*;
+    use crate::mmcif_writer::tests::{dimer, dimer_min, processed, run_together};
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn set_aside(dir: &Path) -> Result<Option<String>> {
+        set_aside_unfit_pdbs(dir, &dir.join("full.pdb"), &dir.join("minimal.pdb"))
+    }
+
+    #[test]
+    fn pdbs_that_fit_are_kept() {
+        let d = processed(&dimer(), &dimer_min(), true);
+        assert_eq!(set_aside(d.path()).unwrap(), None);
+        let n = names(d.path());
+        assert!(n.contains(&"full.pdb".into()) && n.contains(&"minimal.pdb".into()));
+        assert!(!n.contains(&PDBS_UNPUBLISHED.into()), "{n:?}");
+    }
+
+    #[test]
+    fn pdbs_that_fit_need_no_tables() {
+        let d = processed(&dimer(), &dimer_min(), false);
+        assert_eq!(set_aside(d.path()).unwrap(), None);
+    }
+
+    #[test]
+    fn an_unfit_full_pdb_sets_both_aside() {
+        let d = processed(&run_together(&dimer()), &dimer_min(), true);
+        let why = set_aside(d.path()).unwrap().unwrap();
+        assert!(why.starts_with("full.pdb and minimal.pdb were not published"));
+        assert!(why.contains("full.pdb: 1 of"), "{why}");
+        assert!(why.contains("10508.68"), "the line is quoted: {why}");
+        let n = names(d.path());
+        for gone in ["full.pdb", "minimal.pdb"] {
+            assert!(!n.contains(&gone.into()), "{n:?}");
+        }
+        for kept in [
+            "full.pdb.unpublished",
+            "minimal.pdb.unpublished",
+            PDBS_UNPUBLISHED,
+        ] {
+            assert!(n.contains(&kept.into()), "{kept}: {n:?}");
+        }
+        // the set-aside pdb is kept as it was
+        assert_eq!(
+            fs::read_to_string(d.path().join("full.pdb.unpublished")).unwrap(),
+            run_together(&dimer())
+        );
+    }
+
+    #[test]
+    fn an_unfit_minimal_pdb_sets_both_aside() {
+        let d = processed(&dimer(), &run_together(&dimer_min()), true);
+        let why = set_aside(d.path()).unwrap().unwrap();
+        assert!(why.contains("minimal.pdb: 1 of"), "{why}");
+        assert!(!why.contains("full.pdb: "), "full.pdb fits: {why}");
+        assert!(!d.path().join("full.pdb").exists());
+    }
+
+    #[test]
+    fn asterisks_set_both_aside() {
+        let full: String = dimer()
+            .lines()
+            .enumerate()
+            .map(|(i, l)| {
+                let mut l = l.to_string();
+                if i == 4 {
+                    l.replace_range(46..54, "********");
+                }
+                l + "\n"
+            })
+            .collect();
+        let d = processed(&full, &dimer_min(), true);
+        let why = set_aside(d.path()).unwrap().unwrap();
+        assert!(why.contains(r#"columns 47-54 hold "********""#), "{why}");
+    }
+
+    #[test]
+    fn a_second_run_reads_the_reason_kept() {
+        let d = processed(&run_together(&dimer()), &dimer_min(), true);
+        let first = set_aside(d.path()).unwrap();
+        // the pdbs are gone now: the reason comes from the marker
+        assert_eq!(set_aside(d.path()).unwrap(), first);
+    }
+
+    #[test]
+    fn pdbs_written_again_that_fit_clear_the_marker() {
+        let d = processed(&run_together(&dimer()), &dimer_min(), true);
+        set_aside(d.path()).unwrap().unwrap();
+        fs::write(d.path().join("full.pdb"), dimer()).unwrap();
+        fs::write(d.path().join("minimal.pdb"), dimer_min()).unwrap();
+        assert_eq!(set_aside(d.path()).unwrap(), None);
+        assert!(!d.path().join(PDBS_UNPUBLISHED).exists());
+    }
+
+    #[test]
+    fn without_tables_an_unfit_pdb_stops_processing() {
+        let d = processed(&run_together(&dimer()), &dimer_min(), false);
+        let e = set_aside(d.path()).unwrap_err().to_string();
+        assert!(e.contains("no topology atom tables"), "{e}");
+        assert!(e.contains(".tpr"), "says what would let it through: {e}");
+        assert!(e.contains("full.pdb: 1 of"), "{e}");
+        // nothing moved
+        assert!(d.path().join("full.pdb").exists());
+        assert!(!d.path().join(PDBS_UNPUBLISHED).exists());
+    }
+
+    #[test]
+    fn one_table_is_not_the_tables() {
+        let d = processed(&run_together(&dimer()), &dimer_min(), true);
+        fs::remove_file(d.path().join("minimal.atoms.tsv")).unwrap();
+        assert!(!has_atom_tables(d.path()));
+        assert!(set_aside(d.path()).is_err());
+    }
+
+    #[test]
+    fn a_missing_pdb_is_an_error_not_unfit() {
+        let d = processed(&dimer(), &dimer_min(), true);
+        fs::remove_file(d.path().join("minimal.pdb")).unwrap();
+        let e = set_aside(d.path()).unwrap_err().to_string();
+        assert!(e.contains("minimal.pdb"), "{e}");
+    }
+
+    #[test]
+    fn the_unpublished_name_keeps_the_folder() {
+        assert_eq!(
+            unpublished_name(Path::new("/a/rep_1/full.pdb")),
+            PathBuf::from("/a/rep_1/full.pdb.unpublished")
+        );
+    }
+
+    #[test]
+    fn the_working_mmcif_is_written_from_the_tables_after_set_aside() {
+        let d = processed(&run_together(&dimer()), &dimer_min(), true);
+        set_aside(d.path()).unwrap().unwrap();
+        let (full, min) = write_work_mmcifs(
+            d.path(),
+            &d.path().join("full.pdb"),
+            &d.path().join("minimal.pdb"),
+        )
+        .unwrap();
+        let (f, m) = (
+            fs::read_to_string(&full).unwrap(),
+            fs::read_to_string(&min).unwrap(),
+        );
+        assert!(!f.contains("10508.68"), "{f}");
+        let atoms = |t: &str| {
+            t.lines()
+                .filter(|l| l.starts_with("ATOM") || l.starts_with("HETATM"))
+                .count()
+        };
+        assert_eq!(
+            atoms(&f),
+            crate::atoms::read_pdb(&dimer()).unwrap().atoms.len()
+        );
+        assert_eq!(
+            atoms(&m),
+            crate::atoms::read_pdb(&dimer_min()).unwrap().atoms.len()
+        );
+    }
+
+    #[test]
+    fn the_working_mmcif_is_written_when_the_pdbs_fit() {
+        let d = processed(&dimer(), &dimer_min(), true);
+        let (full, min) = write_work_mmcifs(
+            d.path(),
+            &d.path().join("full.pdb"),
+            &d.path().join("minimal.pdb"),
+        )
+        .unwrap();
+        assert!(full.is_file() && min.is_file());
+    }
+
+    #[test]
+    fn the_working_mmcif_is_written_from_the_pdbs_without_tables() {
+        let d = processed(&dimer(), &dimer_min(), false);
+        let (full, _) = write_work_mmcifs(
+            d.path(),
+            &d.path().join("full.pdb"),
+            &d.path().join("minimal.pdb"),
+        )
+        .unwrap();
+        assert!(fs::read_to_string(full).unwrap().contains("data_"));
+    }
+
+    #[test]
+    fn the_full_structure_comes_from_the_tables_after_set_aside() {
+        let d = processed(&run_together(&dimer()), &dimer_min(), true);
+        set_aside(d.path()).unwrap().unwrap();
+        let s = full_structure(&d.path().join("full.pdb")).unwrap();
+        let want = crate::atoms::read_pdb(&dimer()).unwrap();
+        assert_eq!(s.atoms.len(), want.atoms.len());
+        for (a, b) in s.atoms.iter().zip(&want.atoms) {
+            assert_eq!((&a.name, &a.resname), (&b.name, &b.resname));
+            for (x, y) in a.xyz.iter().zip(b.xyz) {
+                assert!((x - y).abs() < 0.006, "{x} vs {y}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_full_structure_comes_from_the_pdb_without_tables() {
+        let d = processed(&dimer(), &dimer_min(), false);
+        let s = full_structure(&d.path().join("full.pdb")).unwrap();
+        assert_eq!(
+            s.atoms.len(),
+            crate::atoms::read_pdb(&dimer()).unwrap().atoms.len()
+        );
+    }
+
+    #[test]
+    fn chains_come_from_the_tables_after_set_aside() {
+        let d = processed(&run_together(&dimer()), &dimer_min(), true);
+        let before = structure_chains(
+            d.path(),
+            &d.path().join("full.pdb"),
+            &d.path().join("minimal.pdb"),
+        )
+        .unwrap();
+        set_aside(d.path()).unwrap().unwrap();
+        let after = structure_chains(
+            d.path(),
+            &d.path().join("full.pdb"),
+            &d.path().join("minimal.pdb"),
+        )
+        .unwrap();
+        assert_eq!(before, after);
+        assert_eq!(after.len(), 2);
     }
 }
