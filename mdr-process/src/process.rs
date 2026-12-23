@@ -344,6 +344,9 @@ pub fn ligand_resnames(
         .arg("smiles-from-structure")
         .arg(pdb)
         .arg("-v")
+        .args(LigandTopology::args(
+            LigandTopology::beside(pdb, &mol_id).as_ref(),
+        ))
         .output()?;
     if !out.status.success() {
         bail!(
@@ -351,8 +354,77 @@ pub fn ligand_resnames(
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
+    warn_topology_not_used(&String::from_utf8_lossy(&out.stderr));
     let found: Vec<InferredLigandStructure> = serde_json::from_slice(&out.stdout)?;
     Ok(LigandResidues::from_found(&found))
+}
+
+// --------------------------------------------------
+/// The topology's word on a structure's atoms, for `mol_id.py`: the bonds of
+/// the standard .psf and the hydrogens the structure lacks. Without them a
+/// ligand's bonds come from one frame's distances, and where the structure
+/// holds heavy atoms only (MISATO) its bond orders are a guess.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LigandTopology {
+    /// `--psf`
+    pub psf: PathBuf,
+    /// `--hydrogens`
+    pub hydrogens: Option<PathBuf>,
+}
+
+impl LigandTopology {
+    /// The one `standard_psfs` wrote beside `structure`: full.psf for
+    /// full.pdb or full.mmcif, minimal.psf for the minimal ones. None when
+    /// there is none, when its bonds are themselves guessed from distances
+    /// (bonds.json), or when `mol_id` is from before `--psf`.
+    pub fn beside(structure: &Path, mol_id: &Path) -> Option<Self> {
+        let psf = structure.with_extension("psf");
+        let summary: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(structure.with_file_name("bonds.json")).ok()?,
+        )
+        .ok()?;
+        let stated = summary["source"].as_str().is_some_and(|s| s != "guessed");
+        if !psf.is_file() || !stated || !script_takes(mol_id, "--psf") {
+            return None;
+        }
+        let hydrogens = structure.with_extension("hydrogens.tsv");
+        Some(Self {
+            psf,
+            hydrogens: hydrogens.is_file().then_some(hydrogens),
+        })
+    }
+
+    /// `mol_id.py`'s arguments for `topology`; none for None
+    fn args(topology: Option<&Self>) -> Vec<String> {
+        let Some(t) = topology else { return vec![] };
+        let mut args = vec!["--psf".to_string(), t.psf.to_string_lossy().to_string()];
+        if let Some(h) = &t.hydrogens {
+            args.extend(["--hydrogens".to_string(), h.to_string_lossy().to_string()]);
+        }
+        args
+    }
+
+    fn sha256(&self) -> Result<String> {
+        let mut hash = sha256_of_file(&self.psf)?;
+        if let Some(h) = &self.hydrogens {
+            hash = format!("{hash}+{}", sha256_of_file(h)?);
+        }
+        Ok(hash)
+    }
+}
+
+/// Whether the Python `script` knows the option `flag`: the scripts are
+/// deployed apart from this program, and argparse refuses one it does not
+fn script_takes(script: &Path, flag: &str) -> bool {
+    fs::read_to_string(script).is_ok_and(|text| text.contains(&format!("\"{flag}\"")))
+}
+
+/// Log what `mol_id.py` says when it sets the topology aside: a .psf of
+/// other atoms than the structure's
+fn warn_topology_not_used(stderr: &str) {
+    for line in stderr.lines().filter(|l| l.contains("topology not used")) {
+        warn!("{line}");
+    }
 }
 
 // --------------------------------------------------
@@ -361,11 +433,15 @@ pub fn ligand_resnames(
 /// SMILES is what a ligand whose InChIKey matches none of them is compared
 /// with by connectivity (`place_ligands`); `smiles_of` is absent from an
 /// `mmcif-input.json` written before it, and then only the keys can place.
+/// `skeleton_of` is there when a topology gave the bonds: the heavy atoms and
+/// what is bonded to what, right even where the bond orders are not.
 #[derive(Debug, Default, Clone, Deserialize, Serialize, PartialEq)]
 pub struct LigandResidues {
     pub resname_of: HashMap<String, String>,
     #[serde(default)]
     pub smiles_of: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub skeleton_of: HashMap<String, String>,
 }
 
 impl LigandResidues {
@@ -376,6 +452,9 @@ impl LigandResidues {
         for l in found {
             out.resname_of.insert(l.inchikey.clone(), l.resname.clone());
             out.smiles_of.insert(l.inchikey.clone(), l.smiles.clone());
+            if let Some(skeleton) = &l.skeleton_smiles {
+                out.skeleton_of.insert(l.inchikey.clone(), skeleton.clone());
+            }
         }
         out
     }
@@ -516,7 +595,10 @@ pub struct Placement {
 ///    the hydrogen count: NADP and ATP stored neutral but simulated
 ///    protonated (14 of the 52 unplaced on staging, 2026-11-05) differ in it.
 ///    Travis's rule for "the same ligand" (10-02, `same_connectivity`;
-///    applied here by Ken's decision of 2026-11-05).
+///    applied here by Ken's decision of 2026-11-05). A residue's SMILES
+///    can be misread and its bonds still known, from the topology, so its
+///    skeleton (`LigandResidues::skeleton_of`) is compared where the SMILES
+///    does not match: the same rule on better evidence.
 ///
 /// The ligand keeps its own stored SMILES and InChIKey; placing decides
 /// only which residue it is. A ligand with no InChIKey is not compared (its
@@ -556,7 +638,15 @@ pub fn place_ligands(
         {
             let mut names = std::collections::BTreeSet::new();
             for (found_key, found_smiles) in &found_smiles {
-                match same_bonds(smiles, found_smiles) {
+                let same = match (
+                    same_bonds(smiles, found_smiles),
+                    residues.skeleton_of.get(*found_key),
+                ) {
+                    (Ok(true), _) => Ok(true),
+                    (_, Some(skeleton)) => same_bonds(smiles, skeleton),
+                    (other, None) => other,
+                };
+                match same {
                     Ok(true) => {
                         if let Some(name) = residues.resname_of.get(*found_key) {
                             names.insert(name.clone());
@@ -2055,8 +2145,10 @@ pub fn standardize(
         }
     };
 
-    // bonds.tsv is rebuilt on any rerun and can be large; bonds.json stays
-    let _ = fs::remove_file(out_dir.join("bonds.tsv"));
+    // These are rebuilt on any rerun and can be large; bonds.json stays
+    for name in ["bonds.tsv", "full.hydrogens.tsv", "minimal.hydrogens.tsv"] {
+        let _ = fs::remove_file(out_dir.join(name));
+    }
 
     let sampled = input_dir.join("sampled.xtc");
     let thumbnail = out_dir.join("thumbnail.png");
@@ -2225,12 +2317,13 @@ enum BondAtoms<'a> {
 }
 
 /// `uv`'s arguments to run `extract_bonds.py` on `atoms`, writing `out`
-/// and `summary`, with the upload's bond `sources`
+/// and `summary`, and `hydrogens` when asked, with the upload's bond `sources`
 fn extract_bonds_args(
     script: &Path,
     atoms: BondAtoms,
     out: &Path,
     summary: &Path,
+    hydrogens: Option<&Path>,
     sources: &[PathBuf],
 ) -> Vec<String> {
     let s = |p: &Path| p.to_string_lossy().to_string();
@@ -2246,8 +2339,11 @@ fn extract_bonds_args(
         s(out),
         "--summary".to_string(),
         s(summary),
-        "--topology".to_string(),
     ]);
+    if let Some(hydrogens) = hydrogens {
+        args.extend(["--hydrogens".to_string(), s(hydrogens)]);
+    }
+    args.push("--topology".to_string());
     args.extend(sources.iter().map(|p| s(p)));
     args
 }
@@ -2259,7 +2355,9 @@ fn extract_bonds_args(
 /// when `MmcifAtoms::for_dir` takes them (mdrepo-rs#141), else from the
 /// pdbs. An `extract_bonds.py` that refuses the tables (one from before
 /// simulation-processing#88) is run again on full.pdb: the same atoms in
-/// the same order, since the tables agree with it.
+/// the same order, since the tables agree with it. Beside the psfs go
+/// full.hydrogens.tsv and minimal.hydrogens.tsv, the hydrogens the topology
+/// has and the structure lacks (`LigandTopology`); not published.
 /// Returns the two paths and any warnings for the submitter.
 fn standard_psfs(
     input_dir: &Path,
@@ -2302,6 +2400,14 @@ fn standard_psfs(
 
     let bonds_tsv = trajectory_dir.join("bonds.tsv");
     let bonds_json = trajectory_dir.join("bonds.json");
+    // An earlier run's must not stand for this one's
+    let hydrogens = trajectory_dir.join(psf_writer::FULL_HYDROGENS);
+    for stale in [&hydrogens, &trajectory_dir.join("minimal.hydrogens.tsv")] {
+        if stale.exists() {
+            fs::remove_file(stale)?;
+        }
+    }
+    let hydrogens = script_takes(&script, "--hydrogens").then_some(hydrogens);
     let run = |atoms: BondAtoms| -> Result<()> {
         let mut cmd = Command::new(uv);
         cmd.current_dir(script_dir).args(extract_bonds_args(
@@ -2309,6 +2415,7 @@ fn standard_psfs(
             atoms,
             &bonds_tsv,
             &bonds_json,
+            hydrogens.as_deref(),
             &sources,
         ));
         debug!("Running {cmd:?}");
@@ -3954,14 +4061,16 @@ pub fn compare_smiles(
 /// Whether two SMILES have the same InChI connectivity (the /c layer and the
 /// heavy-atom formula: the same heavy atoms joined by the same bonds,
 /// hydrogens and charge aside), by `compare_smiles.py`, the same test
-/// `resolve_ligands` uses
+/// `resolve_ligands` uses; or the same skeleton, which is that test for a
+/// SMILES InChI cannot take
 pub fn same_connectivity(
     smiles1: &str,
     smiles2: &str,
     script_dir: &Path,
     uv: &Path,
 ) -> Result<bool> {
-    Ok(compare_smiles(smiles1, smiles2, script_dir, uv)?.same_connectivity)
+    let checked = compare_smiles(smiles1, smiles2, script_dir, uv)?;
+    Ok(checked.same_connectivity || checked.same_skeleton == Some(true))
 }
 
 // --------------------------------------------------
@@ -4005,6 +4114,10 @@ pub struct InferredLigandInputs {
     /// element-corrected copy): a change to `mol_id.py` still invalidates
     /// it, a change to the structure does not
     pub structure_sha256: Option<String>,
+    /// SHA-256 of the topology files it was given beside the structure
+    /// (`LigandTopology`); None without them, and in a file from before them
+    #[serde(default)]
+    pub topology_sha256: Option<String>,
 }
 
 pub const INFERRED_LIGAND_INPUTS_FILE: &str = "inferred_ligands.inputs.json";
@@ -4014,16 +4127,19 @@ impl InferredLigandInputs {
         Ok(InferredLigandInputs {
             mol_id_sha256: sha256_of_file(mol_id)?,
             structure_sha256: Some(sha256_of_file(structure)?),
+            topology_sha256: LigandTopology::beside(structure, mol_id)
+                .map(|t| t.sha256())
+                .transpose()?,
         })
     }
 
     /// Whether a result computed from these inputs stands for `current`
     pub fn covers(&self, current: &InferredLigandInputs) -> bool {
         self.mol_id_sha256 == current.mol_id_sha256
-            && self
-                .structure_sha256
-                .as_ref()
-                .is_none_or(|hash| Some(hash) == current.structure_sha256.as_ref())
+            && self.structure_sha256.as_ref().is_none_or(|hash| {
+                Some(hash) == current.structure_sha256.as_ref()
+                    && self.topology_sha256 == current.topology_sha256
+            })
     }
 
     fn read(path: &Path) -> Option<Self> {
@@ -4073,6 +4189,9 @@ pub fn get_inferred_ligands(
             "--outfile",
             out_file.to_string_lossy().as_ref(),
         ]);
+        cmd.args(LigandTopology::args(
+            LigandTopology::beside(structure, &mol_tools).as_ref(),
+        ));
 
         debug!("Running {cmd:?}");
 
@@ -4081,6 +4200,7 @@ pub fn get_inferred_ligands(
         debug!("{}", str::from_utf8(&output.stdout)?);
 
         let stderr = String::from_utf8_lossy(&output.stderr);
+        warn_topology_not_used(&stderr);
         fs::write(
             &notes_file,
             serde_json::to_string_pretty(&parse_mol_id_notes(&stderr))?,
@@ -5682,6 +5802,7 @@ mod tests {
             BondAtoms::Pdb(p("full.pdb")),
             p("b.tsv"),
             p("b.json"),
+            Some(p("full.hydrogens.tsv")),
             &srcs,
         );
         assert_eq!(
@@ -5695,6 +5816,8 @@ mod tests {
                 "b.tsv",
                 "--summary",
                 "b.json",
+                "--hydrogens",
+                "full.hydrogens.tsv",
                 "--topology",
                 "a.psf",
                 "b.tpr"
@@ -5708,6 +5831,7 @@ mod tests {
             },
             p("b.tsv"),
             p("b.json"),
+            None,
             &[],
         );
         assert_eq!(
@@ -8511,6 +8635,7 @@ mol_id: No ligand-like residue found in minimal.pdb
         let seeded = InferredLigandInputs {
             mol_id_sha256: inputs.mol_id_sha256.clone(),
             structure_sha256: None,
+            topology_sha256: None,
         };
         assert!(seeded.covers(&inputs));
         assert!(seeded.covers(&new_structure));
@@ -8522,6 +8647,106 @@ mol_id: No ligand-like residue found in minimal.pdb
         assert_eq!(InferredLigandInputs::read(&path), Some(inputs));
         fs::write(&path, "{").unwrap();
         assert_eq!(InferredLigandInputs::read(&path), None);
+    }
+
+    /// A folder as `standard_psfs` leaves it, with a mol_id.py that takes
+    /// `--psf`
+    fn topology_folder(source: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let tmp = tempdir().unwrap();
+        let d = |f: &str| tmp.path().join(f);
+        fs::write(d("mol_id.py"), "p.add_argument(\"--psf\")").unwrap();
+        for f in ["minimal.mmcif", "minimal.psf", "full.psf"] {
+            fs::write(d(f), f).unwrap();
+        }
+        fs::write(d("minimal.hydrogens.tsv"), "1\t3\n").unwrap();
+        fs::write(d("bonds.json"), format!(r#"{{"source": "{source}"}}"#)).unwrap();
+        let (mol_id, structure) = (d("mol_id.py"), d("minimal.mmcif"));
+        (tmp, mol_id, structure)
+    }
+
+    #[test]
+    fn the_topology_beside_a_structure_is_its_own_psf() {
+        let (tmp, mol_id, minimal) = topology_folder("prmtop");
+        let d = |f: &str| tmp.path().join(f);
+        let t = LigandTopology::beside(&minimal, &mol_id).unwrap();
+        assert_eq!(t.psf, d("minimal.psf"));
+        assert_eq!(t.hydrogens, Some(d("minimal.hydrogens.tsv")));
+        assert_eq!(
+            LigandTopology::args(Some(&t)),
+            [
+                "--psf".to_string(),
+                d("minimal.psf").display().to_string(),
+                "--hydrogens".to_string(),
+                d("minimal.hydrogens.tsv").display().to_string(),
+            ]
+        );
+        // minimal.pdb has the same atoms; full.pdb has full's, and here no
+        // hydrogens were written for it
+        assert_eq!(
+            LigandTopology::beside(&d("minimal.pdb"), &mol_id),
+            Some(t.clone())
+        );
+        let full = LigandTopology::beside(&d("full.pdb"), &mol_id).unwrap();
+        assert_eq!((full.psf, full.hydrogens), (d("full.psf"), None));
+        assert!(LigandTopology::args(None).is_empty());
+    }
+
+    #[test]
+    fn no_topology_where_it_would_say_nothing_new_or_not_be_understood() {
+        // Bonds guessed from distances are what mol_id.py does by itself
+        let (_tmp, mol_id, minimal) = topology_folder("guessed");
+        assert_eq!(LigandTopology::beside(&minimal, &mol_id), None);
+
+        let (tmp, mol_id, minimal) = topology_folder("tpr");
+        assert!(LigandTopology::beside(&minimal, &mol_id).is_some());
+        // a mol_id.py from before --psf would refuse to run
+        fs::write(&mol_id, "print(1)").unwrap();
+        assert_eq!(LigandTopology::beside(&minimal, &mol_id), None);
+
+        let (tmp2, mol_id, minimal) = topology_folder("tpr");
+        fs::remove_file(tmp2.path().join("minimal.psf")).unwrap();
+        assert_eq!(LigandTopology::beside(&minimal, &mol_id), None);
+
+        // no summary, or not a summary
+        fs::remove_file(tmp.path().join("bonds.json")).unwrap();
+        assert_eq!(
+            LigandTopology::beside(&tmp.path().join("minimal.mmcif"), &mol_id),
+            None
+        );
+        fs::write(tmp.path().join("bonds.json"), "{").unwrap();
+        assert_eq!(
+            LigandTopology::beside(&tmp.path().join("minimal.mmcif"), &mol_id),
+            None
+        );
+    }
+
+    #[test]
+    fn a_new_topology_is_a_new_inference() {
+        let (tmp, mol_id, minimal) = topology_folder("psf");
+        let current = || InferredLigandInputs::current(&mol_id, &minimal).unwrap();
+        let first = current();
+        assert!(first.topology_sha256.is_some() && first.covers(&current()));
+
+        fs::write(tmp.path().join("minimal.hydrogens.tsv"), "1\t2\n").unwrap();
+        assert!(!first.covers(&current()));
+        fs::write(tmp.path().join("minimal.hydrogens.tsv"), "1\t3\n").unwrap();
+        assert!(first.covers(&current()));
+        fs::write(tmp.path().join("minimal.psf"), "other").unwrap();
+        assert!(!first.covers(&current()));
+
+        // A result from before topologies was inferred without one
+        let old: InferredLigandInputs = serde_json::from_value(serde_json::json!({
+            "mol_id_sha256": first.mol_id_sha256,
+            "structure_sha256": first.structure_sha256,
+        }))
+        .unwrap();
+        assert!(!old.covers(&current()));
+        // but a seeded one stands for any structure and its topology
+        let seeded = InferredLigandInputs {
+            structure_sha256: None,
+            ..old
+        };
+        assert!(seeded.covers(&current()));
     }
 
     #[test]
@@ -8625,6 +8850,7 @@ mol_id: No ligand-like residue found in minimal.pdb
                 charge: 0,
                 inchikey: String::new(),
                 resname: resname.into(),
+                skeleton_smiles: None,
             },
             name: crate::types::InferredLigandName {
                 smiles_input: smiles.into(),
@@ -8917,6 +9143,7 @@ mol_id: No ligand-like residue found in minimal.pdb
             inchi2: String::new(),
             connectivity_layer: None,
             same_heavy_atoms: Some(same_connectivity),
+            same_skeleton: Some(same_connectivity),
         }
     }
 
@@ -9005,6 +9232,7 @@ mol_id: No ligand-like residue found in minimal.pdb
                 charge: 0,
                 inchikey: "IKHGUXGNUITLKF-UHFFFAOYSA-N".into(),
                 resname: "ACD".into(),
+                skeleton_smiles: None,
             },
             name: crate::types::InferredLigandName {
                 smiles_input: "CC=O".into(),
@@ -9792,6 +10020,70 @@ mod place_ligands_tests {
         );
     }
 
+    // --- the topology's skeleton ---
+
+    fn with_skeleton(
+        mut r: LigandResidues,
+        key: &str,
+        skeleton: &str,
+    ) -> LigandResidues {
+        r.skeleton_of.insert(key.into(), skeleton.into());
+        r
+    }
+
+    #[test]
+    fn a_misread_residue_is_placed_by_its_skeleton() {
+        let r = with_skeleton(residues(&[("K1", "MOL", "misread")]), "K1", "skeleton");
+        let stub = Stub::new(&[("right", "skeleton")]);
+        let out = place(vec![stored("LIG", Some("right"), Some("K2"))], &r, &stub);
+        assert_eq!(out.ligands[0].resname, "MOL");
+        assert_eq!(out.ligands[0].smiles.as_deref(), Some("right"));
+        assert_eq!(
+            out.by_connectivity,
+            [("LIG".to_string(), "MOL".to_string())]
+        );
+    }
+
+    #[test]
+    fn a_skeleton_that_differs_does_not_place() {
+        let r = with_skeleton(residues(&[("K1", "MOL", "misread")]), "K1", "skeleton");
+        let out = place(
+            vec![stored("LIG", Some("wrong"), Some("K2"))],
+            &r,
+            &Stub::new(&[]),
+        );
+        assert_eq!(out.unplaced, ["LIG"]);
+        assert!(out.ligands.is_empty());
+    }
+
+    #[test]
+    fn a_skeleton_is_not_asked_about_when_the_smiles_matches() {
+        let r = with_skeleton(residues(&[("K1", "MOL", "found")]), "K1", "skeleton");
+        let stub = Stub::new(&[("right", "found")]);
+        place(vec![stored("LIG", Some("right"), Some("K2"))], &r, &stub);
+        assert_eq!(stub.calls.borrow().len(), 1);
+    }
+
+    #[test]
+    fn a_skeleton_answers_when_the_smiles_cannot_be_compared() {
+        let r = with_skeleton(residues(&[("K1", "MOL", "broken")]), "K1", "skeleton");
+        let out = place_ligands(
+            vec![stored("LIG", Some("right"), Some("K2"))],
+            &r,
+            &mut |_, b| if b == "broken" { bail!("no") } else { Ok(true) },
+        );
+        assert_eq!(out.ligands.len(), 1);
+    }
+
+    #[test]
+    fn one_skeleton_on_two_residue_names_does_not_place() {
+        let r = residues(&[("K1", "AAA", "m1"), ("K3", "BBB", "m2")]);
+        let r = with_skeleton(with_skeleton(r, "K1", "s"), "K3", "s");
+        let stub = Stub::new(&[("right", "s")]);
+        let out = place(vec![stored("LIG", Some("right"), Some("K2"))], &r, &stub);
+        assert_eq!(out.unplaced, ["LIG"]);
+    }
+
     // --- the residue maps and mmcif-input.json ---
 
     fn found(key: &str, resname: &str, smiles: &str) -> InferredLigandStructure {
@@ -9803,6 +10095,7 @@ mod place_ligands_tests {
             charge: 0,
             inchikey: key.into(),
             resname: resname.into(),
+            skeleton_smiles: None,
         }
     }
 
@@ -9818,6 +10111,21 @@ mod place_ligands_tests {
             r.smiles_of,
             HashMap::from([("K1".into(), "C".into()), ("K2".into(), "CC".into())])
         );
+    }
+
+    #[test]
+    fn residues_from_found_keep_a_skeleton_where_there_is_one() {
+        let mut one = found("K1", "LIG", "C");
+        one.skeleton_smiles = Some("[C]".into());
+        let r = LigandResidues::from_found(&[one, found("K2", "NAP", "CC")]);
+        assert_eq!(
+            r.skeleton_of,
+            HashMap::from([("K1".to_string(), "[C]".to_string())])
+        );
+        // and mmcif-input.json is as before without any
+        let plain = LigandResidues::from_found(&[found("K2", "NAP", "CC")]);
+        let value = serde_json::to_value(&plain).unwrap();
+        assert!(value.get("skeleton_of").is_none());
     }
 
     #[test]
@@ -9865,6 +10173,21 @@ mod place_ligands_tests {
             checked += 1;
         }
         assert_eq!(checked, 21);
+    }
+
+    /// A stored SMILES against a skeleton, through the real script
+    #[test]
+    #[ignore = "needs compare_smiles.py: SCRIPT_DIR=... cargo test -p mdr-process -- --ignored connectivity"]
+    fn connectivity_of_a_skeleton() {
+        let script_dir =
+            PathBuf::from(std::env::var("SCRIPT_DIR").expect("SCRIPT_DIR"));
+        let uv = which::which("uv").expect("uv");
+        let same =
+            |a: &str, b: &str| same_connectivity(a, b, &script_dir, &uv).unwrap();
+        // methanesulfonamide; MDR00008187's nitrogen of four bonds
+        assert!(same("CS(=O)(=O)N", "[C]-[S](-[O])(-[O])-[N]"));
+        assert!(same("C[NH]1CCOCC1", "[C]-[N]1-[C]-[C]-[O]-[C]-[C]-1"));
+        assert!(!same("CS(=O)(=O)N", "[C]-[S](-[O])-[O]-[N]"));
     }
 
     // --- ligand_residues_min_or_full -----------------------------------------
