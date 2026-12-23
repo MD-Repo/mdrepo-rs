@@ -964,6 +964,26 @@ fn set_placeholder(server: &Server, sim_id: u32, is_placeholder: bool) -> Result
 }
 
 // --------------------------------------------------
+/// An error unless a converted .pdb and .xtc hold the same number of atoms.
+/// Every later step pairs the two by atom order.
+fn same_atom_count(pdb: &Path, xtc: &Path) -> Result<()> {
+    let name = |p: &Path| p.file_name().unwrap_or_default().display().to_string();
+    let in_pdb = crate::output_checks::count_pdb_atoms(pdb)
+        .map_err(|e| anyhow!("{}: {e}", name(pdb)))?;
+    let in_xtc = crate::output_checks::count_xtc_atoms(xtc)
+        .map_err(|e| anyhow!("{}: {e}", name(xtc)))?;
+    if in_pdb == 0 || in_pdb != in_xtc {
+        bail!(
+            "The converted structure and trajectory do not match: {} has \
+             {in_pdb} atoms and {} has {in_xtc}",
+            name(pdb),
+            name(xtc)
+        );
+    }
+    Ok(())
+}
+
+// --------------------------------------------------
 /// How many of a failed conversion's last stdout lines its error keeps
 const STDOUT_TAIL: usize = 40;
 
@@ -1423,19 +1443,12 @@ pub fn process_trajectory(args: ProcessTrajectoryArgs) -> Result<ProcessedTrajec
         fs::create_dir_all(&trajectory_dir)?;
     }
 
-    // The .gro files are not published, but they stay required: a submitted
-    // structure whose atom count is not the topology's leaves no .gro, and
-    // for a .cor or .rst7 nothing else stops that import (`validate` counts
-    // only a submitted .pdb or mmCIF).
-    let full_min_files = &[
-        "full.gro",
-        "full.pdb",
-        "full.xtc",
-        "minimal.gro",
-        "minimal.pdb",
-        "minimal.xtc",
-    ]
-    .map(|filename| trajectory_dir.join(filename));
+    // No .gro: the conversion may still write them, but nothing here reads or
+    // publishes them. They were required until 0.66.0 because their absence
+    // was the only sign of a submitted structure with the wrong atom count;
+    // the conversion now stops on that itself (simulation-processing#106).
+    let full_min_files = &["full.pdb", "full.xtc", "minimal.pdb", "minimal.xtc"]
+        .map(|filename| trajectory_dir.join(filename));
 
     // Known only from the run that converted the trajectory: the arm below
     // that finds the outputs already present never reads the source. That
@@ -1615,6 +1628,15 @@ pub fn process_trajectory(args: ProcessTrajectoryArgs) -> Result<ProcessedTrajec
                 &String::from_utf8_lossy(&output.stdout),
                 &String::from_utf8_lossy(&output.stderr),
             ));
+        }
+
+        // The conversion compares these counts too, but not for a set that
+        // has no .gro
+        for prefix in ["full", "minimal"] {
+            same_atom_count(
+                &trajectory_dir.join(format!("{prefix}.pdb")),
+                &trajectory_dir.join(format!("{prefix}.xtc")),
+            )?;
         }
 
         // The wrapper reports what the SOURCE trajectory held, before this
@@ -7191,6 +7213,40 @@ END
             "a backup was made for a file that needed no change"
         );
         Ok(())
+    }
+
+    /// The pdb and xtc of one prefix must hold the same atoms, with no .gro
+    /// to say so
+    #[test]
+    fn a_converted_pair_must_have_one_atom_count() {
+        let dir = tempdir().unwrap();
+        let d = |f: &str| dir.path().join(f);
+        let line = "ATOM      1  CA  GLY A   1       1.000   2.000   3.000\n";
+        let xyz = [[1.0, 2.0, 3.0]; 12];
+        crate::atoms::testing::write_xtc(&d("full.xtc"), &xyz, [[0.0; 3]; 3]);
+
+        // the first model only, as every reader takes it
+        let model = |n: usize| format!("MODEL        1\n{}ENDMDL\n", line.repeat(n));
+        for text in [line.repeat(12), model(12).repeat(2)] {
+            fs::write(d("full.pdb"), text).unwrap();
+            same_atom_count(&d("full.pdb"), &d("full.xtc")).unwrap();
+        }
+
+        fs::write(d("full.pdb"), line.repeat(11)).unwrap();
+        let e = same_atom_count(&d("full.pdb"), &d("full.xtc"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("full.pdb has 11 atoms and full.xtc has 12"),
+            "{e}"
+        );
+
+        // unreadable is an error, not a pass
+        fs::write(d("full.xtc"), "not an xtc").unwrap();
+        assert!(same_atom_count(&d("full.pdb"), &d("full.xtc")).is_err());
+        fs::write(d("full.xtc"), "").unwrap();
+        fs::write(d("full.pdb"), "END\n").unwrap();
+        assert!(same_atom_count(&d("full.pdb"), &d("full.xtc")).is_err());
     }
 
     // The same rename, on the file shape `trjconv` actually writes: the atoms

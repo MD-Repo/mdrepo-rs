@@ -203,6 +203,37 @@ pub fn read_xtc(path: &Path) -> Result<Frames> {
     }
 }
 
+/// The atoms of an XTC, from its first frame alone
+pub fn count_xtc_atoms(path: &Path) -> Result<usize> {
+    let path_buf = path.to_path_buf();
+    let read = std::panic::catch_unwind(move || -> Result<usize> {
+        let mut frame = molly::Frame::default();
+        molly::XTCReader::open(&path_buf)?.read_frame(&mut frame)?;
+        Ok(frame.natoms())
+    });
+    match read {
+        Ok(r) => r,
+        Err(_) => bail!("the XTC reader stopped on a damaged frame"),
+    }
+}
+
+/// The ATOM/HETATM records of a PDB's first model. Read line by line, and
+/// not as UTF-8: a full.pdb can be hundreds of MB.
+pub fn count_pdb_atoms(path: &Path) -> Result<usize> {
+    use std::io::BufRead;
+    let mut reader = std::io::BufReader::new(fs::File::open(path)?);
+    let (mut line, mut count) = (vec![], 0);
+    while reader.read_until(b'\n', &mut line)? > 0 {
+        if line.starts_with(b"ATOM  ") || line.starts_with(b"HETATM") {
+            count += 1;
+        } else if line.starts_with(b"ENDMDL") {
+            break;
+        }
+        line.clear();
+    }
+    Ok(count)
+}
+
 fn int(s: &str) -> i64 {
     s.trim().parse().unwrap_or(0)
 }
