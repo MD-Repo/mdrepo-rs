@@ -185,6 +185,18 @@ fn write_pair(
         .filter_map(|&(i, j)| Some((*to_min.get(&i)?, *to_min.get(&j)?)))
         .collect();
 
+    // The hydrogens left out, when extract_bonds.py wrote them, on the
+    // minimal atoms too
+    let hydrogens = bonds_tsv.with_file_name(FULL_HYDROGENS);
+    if hydrogens.is_file() {
+        let text = fs::read_to_string(&hydrogens)?;
+        fs::write(
+            min_psf.with_extension("hydrogens.tsv"),
+            minimal_hydrogens(&text, &to_min, full.len())
+                .map_err(|e| anyhow!("{}: {e}", hydrogens.display()))?,
+        )?;
+    }
+
     let full_counts = write_checked(full_psf, &full, &bonds, title)?;
     let min_counts = match write_checked(min_psf, &min, &min_bonds, title) {
         Ok(c) => c,
@@ -194,6 +206,36 @@ fn write_pair(
         }
     };
     Ok((full_counts, min_counts))
+}
+
+// --------------------------------------------------
+/// `extract_bonds.py --hydrogens`'s file, beside bonds.tsv: a full atom's
+/// serial and how many hydrogens the topology has on it and the structure
+/// does not
+pub const FULL_HYDROGENS: &str = "full.hydrogens.tsv";
+
+/// The lines of [`FULL_HYDROGENS`] for the atoms minimal keeps, by minimal
+/// serial. `to_min` is full index to minimal index, 0-based.
+fn minimal_hydrogens(
+    text: &str,
+    to_min: &HashMap<usize, usize>,
+    num_full: usize,
+) -> Result<String> {
+    let mut kept = vec![];
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let bad = || anyhow!("not an atom and a count: {line:?}");
+        let (serial, count) = line.split_once('\t').ok_or_else(bad)?;
+        let serial: usize = serial.trim().parse().map_err(|_| bad())?;
+        let count: usize = count.trim().parse().map_err(|_| bad())?;
+        if serial == 0 || serial > num_full {
+            bail!("atom {serial} of {num_full}");
+        }
+        if let Some(&m) = to_min.get(&(serial - 1)) {
+            kept.push((m + 1, count));
+        }
+    }
+    kept.sort_unstable();
+    Ok(kept.iter().map(|(m, n)| format!("{m}\t{n}\n")).collect())
 }
 
 // --------------------------------------------------
@@ -1135,6 +1177,53 @@ mod tests {
         .to_string();
         assert!(e.contains("is not two of 15 atoms"), "{e}");
         assert!(!d("f.psf").exists() && !d("m.psf").exists());
+    }
+
+    #[test]
+    fn the_hydrogens_go_with_the_atoms_minimal_keeps() {
+        let to_min = HashMap::from([(0, 1), (2, 0), (5, 2)]);
+        let get = |text: &str| minimal_hydrogens(text, &to_min, 6);
+        assert_eq!(get("1\t3\n2\t1\n3\t2\n").unwrap(), "1\t2\n2\t3\n");
+        assert_eq!(get("").unwrap(), "");
+        assert_eq!(get("6\t1\n\n").unwrap(), "3\t1\n");
+        for bad in ["0\t1\n", "7\t1\n", "1 1\n", "x\t1\n", "1\t-1\n"] {
+            assert!(get(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn write_pair_writes_minimal_hydrogens_only_when_full_has_them() {
+        let dir = tempdir().unwrap();
+        let d = |f: &str| dir.path().join(f);
+        fs::write(d("bonds.tsv"), "1\t2\n").unwrap();
+        let atom = |name: &str| PdbAtom {
+            name: name.into(),
+            resname: "MOL".into(),
+            resid: "1".into(),
+            segid: "A".into(),
+            element: "C".into(),
+            xyz: [0.0; 3],
+        };
+        let write = || {
+            write_pair(
+                vec![atom("C1"), atom("C2")],
+                vec![atom("C2")],
+                &[1],
+                &d("bonds.tsv"),
+                &d("full.psf"),
+                &d("minimal.psf"),
+                "t",
+            )
+        };
+        write().unwrap();
+        assert!(!d("minimal.hydrogens.tsv").exists());
+        fs::write(d(FULL_HYDROGENS), "1\t3\n2\t2\n").unwrap();
+        write().unwrap();
+        let got = fs::read_to_string(d("minimal.hydrogens.tsv")).unwrap();
+        assert_eq!(got, "1\t2\n");
+        // of another structure: no psf rather than a wrong one
+        fs::write(d(FULL_HYDROGENS), "3\t3\n").unwrap();
+        assert!(write().unwrap_err().to_string().contains("atom 3 of 2"));
     }
 
     #[test]

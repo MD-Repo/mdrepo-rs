@@ -1615,6 +1615,12 @@ pub struct InferredLigandStructure {
     pub charge: i32,
     pub inchikey: String,
     pub resname: String,
+
+    /// The heavy atoms joined by the topology's bonds, all single, when
+    /// `mol_id.py` was given a topology: not a molecule to publish, but which
+    /// one it is, even where `smiles` has the bond orders wrong
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skeleton_smiles: Option<String>,
 }
 
 // --------------------------------------------------
@@ -1641,6 +1647,12 @@ pub struct CheckedLigand {
     /// InChI /c layer alone (`compare_smiles` logs it).
     #[serde(default)]
     pub same_heavy_atoms: Option<bool>,
+
+    /// Whether the two have the same heavy atoms joined the same way, read
+    /// off the SMILES and needing no InChI. `None` from a compare_smiles.py
+    /// from before it.
+    #[serde(default)]
+    pub same_skeleton: Option<bool>,
 }
 
 // --------------------------------------------------
