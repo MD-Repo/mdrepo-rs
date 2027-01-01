@@ -18,7 +18,7 @@ libmdrepo = { path = "../libmdrepo" }
 mdr-db = { path = "../mdr-db" }
 log = "0.4.29"
 num_cpus = "1.17.0"
-pdbrust = { version = "0.7.1", features = ["filter"] }
+pdbrust = { version = "0.8.0", features = ["filter"] }
 rayon = "1.12.0"
 regex = "1.12.3"
 reqwest = { version = "0.13.1", features = ["blocking", "json"] }
@@ -28,7 +28,7 @@ sha1 = "0.11"
 strum = "0.28"
 strum_macros = "0.28"
 toml = "1"
-toml_edit = "0.22"
+toml_edit = "0.25"
 validator = { version = "0.21", features = ["derive"] }
 which = "8.0.0"
 
